@@ -109,14 +109,7 @@ private:
     std::map<std::vector<std::optional<std::string>>, LocalExchangeSourceOperator::PartialChunks>::iterator
     _max_row_partition_chunks();
 
-    bool _key_partition_pending_chunk_empty() const {
-        for (const auto& pending_chunks : _partition_key2partial_chunks) {
-            if (!pending_chunks.second.queue.empty()) {
-                return false;
-            }
-        }
-        return true;
-    }
+    bool _key_partition_pending_chunk_empty() const { return _partition_key2partial_chunks.empty(); }
 
     bool _is_finished = false;
     std::queue<PassthroughChunk> _full_chunk_queue;

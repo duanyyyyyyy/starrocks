@@ -16,6 +16,7 @@
 
 #include "column/chunk.h"
 #include "column/chunk_extra_data.h"
+#include "common/constexpr.h"
 #include "exec/pipeline/exchange/local_exchange.h"
 #include "runtime/runtime_state.h"
 
@@ -59,6 +60,9 @@ Status LocalExchangeSourceOperator::add_chunk(ChunkPtr chunk, const std::shared_
 Status LocalExchangeSourceOperator::add_chunk(const std::vector<std::optional<std::string>>& partition_key,
                                               const std::vector<std::pair<TypeDescriptor, ColumnPtr>>& partition_datum,
                                               ChunkUniquePtr chunk) {
+    if (chunk == nullptr || chunk->num_rows() == 0) {
+        return Status::OK();
+    }
     auto notify = defer_notify();
     std::lock_guard<std::mutex> l(_chunk_lock);
     if (_is_finished) {
@@ -85,9 +89,17 @@ bool LocalExchangeSourceOperator::is_finished() const {
 
 bool LocalExchangeSourceOperator::has_output() const {
     std::lock_guard<std::mutex> l(_chunk_lock);
-
-    return !_full_chunk_queue.empty() || _partition_rows_num >= _factory->runtime_state()->chunk_size() ||
-           _key_partition_max_rows() > 0 || ((_is_finished || _memory_manager->is_full()) && _partition_rows_num > 0);
+    if (!_full_chunk_queue.empty()) {
+        return true;
+    }
+    const size_t chunk_size =
+            _factory->runtime_state() != nullptr ? _factory->runtime_state()->chunk_size() : DEFAULT_CHUNK_SIZE;
+    if (_partition_rows_num >= chunk_size || ((_is_finished || _memory_manager->is_full()) && _partition_rows_num > 0)) {
+        return true;
+    }
+    const int64_t max_key_rows = _key_partition_max_rows();
+    return max_key_rows >= static_cast<int64_t>(chunk_size) ||
+           ((_is_finished || _memory_manager->is_half_full() || _memory_manager->is_full()) && max_key_rows > 0);
 }
 
 Status LocalExchangeSourceOperator::set_finished(RuntimeState* state) {
@@ -114,10 +126,19 @@ StatusOr<ChunkPtr> LocalExchangeSourceOperator::pull_chunk(RuntimeState* state) 
     auto* exchanger = down_cast<LocalExchangeSourceOperatorFactory*>(_factory)->exchanger();
     auto notify = exchanger->defer_notify_sink();
     ChunkPtr chunk = _pull_passthrough_chunk(state);
-    if (chunk == nullptr && _key_partition_pending_chunk_empty()) {
-        chunk = _pull_shuffle_chunk(state);
-    } else if (chunk == nullptr && !_key_partition_pending_chunk_empty()) {
-        chunk = _pull_key_partition_chunk(state);
+    if (chunk == nullptr) {
+        bool has_key_partition = false;
+        bool has_shuffle_partition = false;
+        {
+            std::lock_guard<std::mutex> l(_chunk_lock);
+            has_key_partition = !_partition_key2partial_chunks.empty();
+            has_shuffle_partition = !_partition_chunk_queue.empty();
+        }
+        if (has_key_partition) {
+            chunk = _pull_key_partition_chunk(state);
+        } else if (has_shuffle_partition) {
+            chunk = _pull_shuffle_chunk(state);
+        }
     }
     return std::move(chunk);
 }
@@ -205,13 +226,17 @@ ChunkPtr LocalExchangeSourceOperator::_pull_key_partition_chunk(RuntimeState* st
         DCHECK(!partial_chunks.queue.empty());
 
         while (!partial_chunks.queue.empty() &&
-               num_rows + partial_chunks.queue.front().chunk->num_rows() <= state->chunk_size()) {
+               (selected_partition_chunks.empty() ||
+                num_rows + partial_chunks.queue.front().chunk->num_rows() <= state->chunk_size())) {
             num_rows += partial_chunks.queue.front().chunk->num_rows();
             selected_partition_chunks.push_back(std::move(partial_chunks.queue.front()));
             partial_chunks.queue.pop();
         }
 
         partial_chunks.num_rows -= num_rows;
+        if (partial_chunks.queue.empty()) {
+            _partition_key2partial_chunks.erase(it);
+        }
     }
     Columns partition_key_columns;
     std::vector<ChunkExtraColumnsMeta> extra_metas;
@@ -223,10 +248,15 @@ ChunkPtr LocalExchangeSourceOperator::_pull_key_partition_chunk(RuntimeState* st
         extra_metas.push_back(ChunkExtraColumnsMeta{datum.first, true /*useless*/, true /*useless*/});
     }
     chunk_extra_data = std::make_shared<ChunkExtraColumnsData>(extra_metas, std::move(partition_key_columns));
+    if (selected_partition_chunks.size() == 1) {
+        ChunkPtr chunk(std::move(selected_partition_chunks[0].chunk));
+        chunk->set_extra_data(std::move(chunk_extra_data));
+        return chunk;
+    }
     // Unlock during merging partition chunks into a full chunk.
     ChunkPtr chunk = selected_partition_chunks[0].chunk->clone_empty_with_slot();
     chunk->reserve(num_rows);
-    chunk->set_extra_data(chunk_extra_data);
+    chunk->set_extra_data(std::move(chunk_extra_data));
     for (const auto& partition_chunk : selected_partition_chunks) {
         // NOTE: unpack column if `partition_chunk.chunk` constains const column
         chunk->append(*partition_chunk.chunk);
