@@ -952,6 +952,7 @@ TEST_F(ParquetFileWriterTest, TestFactoryParquetWriterSizes) {
     ASSERT_OK(maybe_writer.status());
     auto writer = std::move(maybe_writer.value().writer);
     ASSERT_OK(writer->init());
+    stream->advance(kThreeGB);
     auto chunk = std::make_shared<Chunk>();
     chunk->append_column(ColumnTestHelper::build_column<uint8_t>({0, 1, 1, 0}), 0);
     ASSERT_OK(writer->write(chunk.get()));
@@ -986,6 +987,7 @@ TEST_F(ParquetFileWriterTest, TestFactoryCompressionLevel) {
     ASSERT_OK(maybe_writer.status());
     auto writer = std::move(maybe_writer.value().writer);
     ASSERT_OK(writer->init());
+    stream->advance(kThreeGB);
 
     auto chunk = std::make_shared<Chunk>();
     chunk->append_column(ColumnTestHelper::build_nullable_column<Slice>({"hello", "hello", "world"}), 0);
@@ -1357,6 +1359,7 @@ TEST_F(ParquetFileWriterTest, TestColumnDictionaryEncodingDisabled) {
 
     auto writer = std::move(maybe_writer.value().writer);
     ASSERT_OK(writer->init());
+    stream->advance(kThreeGB);
 
     // Write monotonically increasing pos values (typical for position delete files)
     auto chunk = std::make_shared<Chunk>();
@@ -1447,6 +1450,7 @@ TEST_F(ParquetFileWriterTest, TestColumnDictionaryEncodingEnabledByDefault) {
 
     auto writer = std::move(maybe_writer.value().writer);
     ASSERT_OK(writer->init());
+    stream->advance(kThreeGB);
 
     // Write repeated values (good for dictionary encoding)
     auto chunk = std::make_shared<Chunk>();
@@ -1635,6 +1639,7 @@ TEST_F(ParquetFileWriterTest, TestFactoryParsesEncryptionOptions) {
     ASSIGN_OR_ASSERT_FAIL(auto writer_and_stream, factory.create("/test_factory_encrypted.parquet"));
     auto writer = std::move(writer_and_stream.writer);
     ASSERT_OK(writer->init());
+    stream->advance(kThreeGB);
     auto chunk = std::make_shared<Chunk>();
     chunk->append_column(ColumnTestHelper::build_column<int32_t>({7, 8}), 0);
     ASSERT_OK(writer->write(chunk.get()));
@@ -1774,6 +1779,71 @@ TEST_F(ParquetFileWriterTest, TestWriteTimestamptzAdjustedToUtc) {
     auto read_chunk = _read_all_rows(type_descs, column_names);
     ASSERT_TRUE(read_chunk != nullptr);
     parquet::Utils::assert_equal_chunk(chunk.get(), read_chunk.get());
+}
+
+TEST_F(ParquetFileWriterTest, TestArrowMemoryPoolZeroSizeAllocation) {
+    ArrowMemoryPool pool;
+    uint8_t* ptr = nullptr;
+    ASSERT_TRUE(pool.Allocate(0, 64, &ptr).ok());
+    ASSERT_NE(ptr, nullptr);
+    EXPECT_EQ(0, pool.bytes_allocated());
+    EXPECT_EQ(0, pool.num_allocations());
+
+    uint8_t* zero_ptr = ptr;
+    ASSERT_TRUE(pool.Reallocate(0, 128, 64, &ptr).ok());
+    ASSERT_NE(ptr, nullptr);
+    EXPECT_NE(zero_ptr, ptr);
+    EXPECT_EQ(128, pool.bytes_allocated());
+    EXPECT_EQ(1, pool.num_allocations());
+
+    ASSERT_TRUE(pool.Reallocate(128, 0, 64, &ptr).ok());
+    EXPECT_EQ(zero_ptr, ptr);
+    EXPECT_EQ(0, pool.bytes_allocated());
+
+    pool.Free(ptr, 0, 64);
+    EXPECT_EQ(0, pool.bytes_allocated());
+}
+
+TEST_F(ParquetFileWriterTest, TestGetWrittenBytesExceeds2GB) {
+    class CountingOutputStream final : public arrow::io::OutputStream {
+    public:
+        CountingOutputStream() { set_mode(arrow::io::FileMode::WRITE); }
+        void advance(int64_t nbytes) { _offset += nbytes; }
+        arrow::Status Write(const void* /*data*/, int64_t nbytes) override {
+            _offset += nbytes;
+            return arrow::Status::OK();
+        }
+        arrow::Status Close() override {
+            _closed = true;
+            return arrow::Status::OK();
+        }
+        arrow::Result<int64_t> Tell() const override { return _offset; }
+        bool closed() const override { return _closed; }
+
+    private:
+        int64_t _offset = 0;
+        bool _closed = false;
+    };
+
+    constexpr int64_t kThreeGB = 3LL * 1024 * 1024 * 1024;
+    auto stream = std::make_shared<CountingOutputStream>();
+    std::vector<TypeDescriptor> type_descs{TYPE_BIGINT_DESC};
+    auto column_evaluators = ColumnSlotIdEvaluator::from_types(type_descs);
+    auto writer = std::make_unique<ParquetFileWriter>("/large_offset.parquet", stream,
+                                                      _make_type_names(type_descs), type_descs,
+                                                      std::move(column_evaluators), _compression_type,
+                                                      _writer_options, [] {});
+    ASSERT_OK(writer->init());
+    stream->advance(kThreeGB);
+
+    auto chunk = std::make_shared<Chunk>();
+    chunk->append_column(ColumnTestHelper::build_nullable_column<int64_t>({1, 2, 3, 4}), 0);
+    ASSERT_OK(writer->write(chunk.get()));
+
+    EXPECT_GT(writer->get_written_bytes(), kThreeGB);
+    auto commit = writer->close();
+    ASSERT_OK(commit.io_status);
+    EXPECT_GT(commit.file_statistics.file_size, kThreeGB);
 }
 
 } // namespace starrocks::formats
