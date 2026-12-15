@@ -168,15 +168,17 @@ TzOffsetCache& LevelBuilder::_get_tz_offset_cache() {
 
 size_t LevelBuilder::retained_scratch_bytes() const {
     return vector_capacity_bytes(_scratch_values) + vector_capacity_bytes(_scratch_flba) +
-           vector_capacity_bytes(_scratch_null_bitset) + vector_capacity_bytes(_leaf_def_levels) +
-           vector_capacity_bytes(_all_ones_def_levels) + vector_capacity_bytes(_scratch_day_seconds) +
-           vector_capacity_bytes(_scratch_tz_offsets) + (_tz_offset_cache != nullptr ? sizeof(TzOffsetCache) : 0);
+           vector_capacity_bytes(_scratch_null_bitset) + vector_capacity_bytes(_scratch_null_bytes) +
+           vector_capacity_bytes(_leaf_def_levels) + vector_capacity_bytes(_all_ones_def_levels) +
+           vector_capacity_bytes(_scratch_day_seconds) + vector_capacity_bytes(_scratch_tz_offsets) +
+           (_tz_offset_cache != nullptr ? sizeof(TzOffsetCache) : 0);
 }
 
 void LevelBuilder::_trim_oversized_scratch_buffers() {
     trim_if_oversized(_scratch_values, kMaxRetainedScratchBytesPerBuffer);
     trim_if_oversized(_scratch_flba, kMaxRetainedScratchBytesPerBuffer);
     trim_if_oversized(_scratch_null_bitset, kMaxRetainedScratchBytesPerBuffer);
+    trim_if_oversized(_scratch_null_bytes, kMaxRetainedScratchBytesPerBuffer);
     trim_if_oversized(_leaf_def_levels, kMaxRetainedScratchBytesPerBuffer);
     trim_if_oversized(_all_ones_def_levels, kMaxRetainedScratchBytesPerBuffer);
     trim_if_oversized(_scratch_day_seconds, kMaxRetainedScratchBytesPerBuffer);
@@ -187,6 +189,333 @@ Status LevelBuilder::write(const LevelBuilderContext& ctx, const ColumnPtr& col,
                            const CallbackFunction& write_leaf_callback) {
     DeferOp trim_guard([this] { _trim_oversized_scratch_buffers(); });
     return _write_column_chunk(ctx, _type_desc, _root, col, write_leaf_callback);
+}
+
+StatusOr<bool> LevelBuilder::write_by_permutation(std::span<const Column* const> raw_cols,
+                                                  std::span<const PermutationItem> permutation,
+                                                  const CallbackFunction& write_leaf_callback) {
+    if (raw_cols.empty() || permutation.empty()) {
+        return true;
+    }
+    if (!_root->is_primitive()) {
+        return false;
+    }
+
+    // Only handle flat primitive leaf types directly; complex/JSON/VARIANT fall back cleanly.
+    switch (_type_desc.type) {
+    case TYPE_BOOLEAN:
+    case TYPE_TINYINT:
+    case TYPE_SMALLINT:
+    case TYPE_INT:
+    case TYPE_BIGINT:
+    case TYPE_FLOAT:
+    case TYPE_DOUBLE:
+    case TYPE_DECIMAL32:
+    case TYPE_DECIMAL64:
+    case TYPE_DECIMAL128:
+    case TYPE_DATE:
+    case TYPE_TIME:
+    case TYPE_DATETIME:
+    case TYPE_CHAR:
+    case TYPE_VARCHAR:
+    case TYPE_BINARY:
+    case TYPE_VARBINARY:
+        break;
+    default:
+        return false;
+    }
+
+    DeferOp trim_guard([this] { _trim_oversized_scratch_buffers(); });
+
+    const size_t num_chunks = raw_cols.size();
+    const bool single_chunk = (num_chunks == 1);
+    const size_t total_rows = permutation.size();
+    constexpr size_t kSliceRows = 4096;
+    constexpr size_t kPrefetchDist = 16;
+
+    bool any_has_null = false;
+    std::vector<const uint8_t*> null_ptrs;
+    for (const Column* col : raw_cols) {
+        if (col->has_null()) {
+            any_has_null = true;
+            break;
+        }
+    }
+    if (any_has_null) {
+        null_ptrs.resize(num_chunks, nullptr);
+        for (size_t k = 0; k < num_chunks; ++k) {
+            if (raw_cols[k]->has_null()) {
+                null_ptrs[k] = down_cast<const NullableColumn*>(raw_cols[k])->null_column()->immutable_data().data();
+            }
+        }
+        const size_t cap = std::min(kSliceRows, total_rows);
+        if (_scratch_null_bytes.size() < cap) {
+            _scratch_null_bytes.resize(cap);
+        }
+    }
+
+    auto gather_nulls = [&](std::span<const PermutationItem> slice) -> const uint8_t* {
+        if (!any_has_null) {
+            return nullptr;
+        }
+        const size_t n = slice.size();
+        uint8_t* __restrict dst = _scratch_null_bytes.data();
+        if (single_chunk) {
+            const uint8_t* __restrict src = null_ptrs[0];
+            for (size_t j = 0; j < n; ++j) {
+                dst[j] = src[slice[j].index_in_chunk];
+            }
+        } else {
+            const uint8_t* const* __restrict ptrs = null_ptrs.data();
+            for (size_t j = 0; j < n; ++j) {
+                if (j + kPrefetchDist < n) {
+                    const auto pf = slice[j + kPrefetchDist];
+                    if (const uint8_t* pnp = ptrs[pf.chunk_index]; pnp != nullptr) {
+                        __builtin_prefetch(pnp + pf.index_in_chunk, 0, 0);
+                    }
+                }
+                const auto p = slice[j];
+                const uint8_t* np = ptrs[p.chunk_index];
+                dst[j] = np != nullptr ? np[p.index_in_chunk] : 0;
+            }
+        }
+        return dst;
+    };
+
+    auto emit_primitive = [&](size_t n, const uint8_t* null_col, uint8_t* values) {
+        LevelBuilderContext ctx(n);
+        int16_t* def_levels = _make_leaf_def_levels(ctx, _root, null_col, n);
+        uint8_t* null_bitset = _make_leaf_null_bitset(ctx, null_col, n);
+        write_leaf_callback(LevelBuilderResult{
+                .num_levels = static_cast<int64_t>(n),
+                .def_levels = def_levels,
+                .rep_levels = nullptr,
+                .values = values,
+                .null_bitset = null_bitset,
+        });
+    };
+
+    auto run_fixed_gather = [&]<LogicalType lt, typename TargetT, typename TransformFn>(TransformFn&& transform) {
+        using SourceT = RunTimeCppType<lt>;
+        std::vector<const SourceT*> data_ptrs(num_chunks);
+        for (size_t k = 0; k < num_chunks; ++k) {
+            const Column* data_col = ColumnHelper::get_data_column(raw_cols[k]);
+            data_ptrs[k] = down_cast<const RunTimeColumnType<lt>*>(data_col)->immutable_data().data();
+        }
+        for (size_t offset = 0; offset < total_rows; offset += kSliceRows) {
+            const size_t n = std::min(kSliceRows, total_rows - offset);
+            const auto slice = permutation.subspan(offset, n);
+            const uint8_t* null_col = gather_nulls(slice);
+            TargetT* __restrict values = _alloc_scratch_values<TargetT>(n);
+            if (single_chunk) {
+                const SourceT* __restrict src = data_ptrs[0];
+                for (size_t j = 0; j < n; ++j) {
+                    values[j] = transform(src[slice[j].index_in_chunk]);
+                }
+            } else {
+                const SourceT* const* __restrict ptrs = data_ptrs.data();
+                for (size_t j = 0; j < n; ++j) {
+                    if (j + kPrefetchDist < n) {
+                        const auto pf = slice[j + kPrefetchDist];
+                        __builtin_prefetch(ptrs[pf.chunk_index] + pf.index_in_chunk, 0, 0);
+                    }
+                    const auto p = slice[j];
+                    values[j] = transform(ptrs[p.chunk_index][p.index_in_chunk]);
+                }
+            }
+            emit_primitive(n, null_col, reinterpret_cast<uint8_t*>(values));
+        }
+    };
+
+    auto run_decimal_flba_gather = [&]<LogicalType lt>() {
+        using CppT = RunTimeCppType<lt>;
+        std::vector<const CppT*> data_ptrs(num_chunks);
+        for (size_t k = 0; k < num_chunks; ++k) {
+            const Column* data_col = ColumnHelper::get_data_column(raw_cols[k]);
+            data_ptrs[k] = down_cast<const RunTimeColumnType<lt>*>(data_col)->immutable_data().data();
+        }
+        const size_t padding = sizeof(CppT) - ParquetUtils::decimal_precision_to_byte_count(_type_desc.precision);
+        for (size_t offset = 0; offset < total_rows; offset += kSliceRows) {
+            const size_t n = std::min(kSliceRows, total_rows - offset);
+            const auto slice = permutation.subspan(offset, n);
+            const uint8_t* null_col = gather_nulls(slice);
+            CppT* __restrict values = _alloc_scratch_values<CppT>(n);
+            if (single_chunk) {
+                const CppT* __restrict src = data_ptrs[0];
+                for (size_t j = 0; j < n; ++j) {
+                    values[j] = BitUtil::big_endian<CppT>(src[slice[j].index_in_chunk]);
+                }
+            } else {
+                const CppT* const* __restrict ptrs = data_ptrs.data();
+                for (size_t j = 0; j < n; ++j) {
+                    if (j + kPrefetchDist < n) {
+                        const auto pf = slice[j + kPrefetchDist];
+                        __builtin_prefetch(ptrs[pf.chunk_index] + pf.index_in_chunk, 0, 0);
+                    }
+                    const auto p = slice[j];
+                    values[j] = BitUtil::big_endian<CppT>(ptrs[p.chunk_index][p.index_in_chunk]);
+                }
+            }
+            const size_t min_flba_slots = std::max<size_t>(1, n);
+            if (UNLIKELY(_scratch_flba.size() < min_flba_slots)) {
+                _scratch_flba.resize(min_flba_slots);
+            }
+            auto* __restrict flba_values = reinterpret_cast<::parquet::FixedLenByteArray*>(_scratch_flba.data());
+            for (size_t j = 0; j < n; ++j) {
+                flba_values[j].ptr = reinterpret_cast<const uint8_t*>(values + j) + padding;
+            }
+            emit_primitive(n, null_col, reinterpret_cast<uint8_t*>(flba_values));
+        }
+    };
+
+    auto run_binary_gather = [&]<LogicalType lt>() {
+        bool all_small_offsets = true;
+        std::vector<const RunTimeColumnType<lt>*> bin_cols(num_chunks);
+        for (size_t k = 0; k < num_chunks; ++k) {
+            const Column* data_col = ColumnHelper::get_data_column(raw_cols[k]);
+            bin_cols[k] = down_cast<const RunTimeColumnType<lt>*>(data_col);
+            if (bin_cols[k]->get_offset().is_large()) {
+                all_small_offsets = false;
+            }
+        }
+        if (all_small_offsets) {
+            std::vector<const uint32_t*> off_ptrs(num_chunks);
+            std::vector<const uint8_t*> byte_ptrs(num_chunks);
+            for (size_t k = 0; k < num_chunks; ++k) {
+                off_ptrs[k] = bin_cols[k]->get_offset().small_storage().data();
+                byte_ptrs[k] = reinterpret_cast<const uint8_t*>(bin_cols[k]->get_immutable_bytes().data());
+            }
+            for (size_t offset = 0; offset < total_rows; offset += kSliceRows) {
+                const size_t n = std::min(kSliceRows, total_rows - offset);
+                const auto slice = permutation.subspan(offset, n);
+                const uint8_t* null_col = gather_nulls(slice);
+                auto* __restrict values = _alloc_scratch_values<::parquet::ByteArray>(n);
+                if (single_chunk) {
+                    const uint32_t* __restrict offs = off_ptrs[0];
+                    const uint8_t* __restrict bytes = byte_ptrs[0];
+                    for (size_t j = 0; j < n; ++j) {
+                        const uint32_t idx = slice[j].index_in_chunk;
+                        const uint32_t start = offs[idx];
+                        values[j].len = offs[idx + 1] - start;
+                        values[j].ptr = bytes + start;
+                    }
+                } else {
+                    const uint32_t* const* __restrict offs_arr = off_ptrs.data();
+                    const uint8_t* const* __restrict bytes_arr = byte_ptrs.data();
+                    for (size_t j = 0; j < n; ++j) {
+                        if (j + kPrefetchDist < n) {
+                            const auto pf = slice[j + kPrefetchDist];
+                            __builtin_prefetch(offs_arr[pf.chunk_index] + pf.index_in_chunk, 0, 0);
+                        }
+                        const auto p = slice[j];
+                        const uint32_t* offs = offs_arr[p.chunk_index];
+                        const uint32_t start = offs[p.index_in_chunk];
+                        const uint32_t len = offs[p.index_in_chunk + 1] - start;
+                        const uint8_t* ptr = bytes_arr[p.chunk_index] + start;
+                        values[j].len = len;
+                        values[j].ptr = ptr;
+                        if (len > 0) {
+                            __builtin_prefetch(ptr, 0, 1);
+                        }
+                    }
+                }
+                emit_primitive(n, null_col, reinterpret_cast<uint8_t*>(values));
+            }
+        } else {
+            for (size_t offset = 0; offset < total_rows; offset += kSliceRows) {
+                const size_t n = std::min(kSliceRows, total_rows - offset);
+                const auto slice = permutation.subspan(offset, n);
+                const uint8_t* null_col = gather_nulls(slice);
+                auto* __restrict values = _alloc_scratch_values<::parquet::ByteArray>(n);
+                for (size_t j = 0; j < n; ++j) {
+                    const auto p = slice[j];
+                    const Slice s = bin_cols[p.chunk_index]->get_slice(p.index_in_chunk);
+                    values[j].len = static_cast<uint32_t>(s.size);
+                    values[j].ptr = reinterpret_cast<const uint8_t*>(s.data);
+                }
+                emit_primitive(n, null_col, reinterpret_cast<uint8_t*>(values));
+            }
+        }
+    };
+
+    switch (_type_desc.type) {
+    case TYPE_BOOLEAN:
+        run_fixed_gather.template operator()<TYPE_BOOLEAN, bool>([](uint8_t v) { return v != 0; });
+        return true;
+    case TYPE_TINYINT:
+        run_fixed_gather.template operator()<TYPE_TINYINT, int32_t>([](int8_t v) { return static_cast<int32_t>(v); });
+        return true;
+    case TYPE_SMALLINT:
+        run_fixed_gather.template operator()<TYPE_SMALLINT, int32_t>([](int16_t v) { return static_cast<int32_t>(v); });
+        return true;
+    case TYPE_INT:
+        run_fixed_gather.template operator()<TYPE_INT, int32_t>([](int32_t v) { return v; });
+        return true;
+    case TYPE_BIGINT:
+        run_fixed_gather.template operator()<TYPE_BIGINT, int64_t>([](int64_t v) { return v; });
+        return true;
+    case TYPE_FLOAT:
+        run_fixed_gather.template operator()<TYPE_FLOAT, float>([](float v) { return v; });
+        return true;
+    case TYPE_DOUBLE:
+        run_fixed_gather.template operator()<TYPE_DOUBLE, double>([](double v) { return v; });
+        return true;
+    case TYPE_DECIMAL32:
+        if (!_use_legacy_decimal_encoding) {
+            run_fixed_gather.template operator()<TYPE_DECIMAL32, int32_t>([](int32_t v) { return v; });
+        } else {
+            run_decimal_flba_gather.template operator()<TYPE_DECIMAL32>();
+        }
+        return true;
+    case TYPE_DECIMAL64:
+        if (!_use_legacy_decimal_encoding) {
+            run_fixed_gather.template operator()<TYPE_DECIMAL64, int64_t>([](int64_t v) { return v; });
+        } else {
+            run_decimal_flba_gather.template operator()<TYPE_DECIMAL64>();
+        }
+        return true;
+    case TYPE_DECIMAL128:
+        run_decimal_flba_gather.template operator()<TYPE_DECIMAL128>();
+        return true;
+    case TYPE_DATE:
+        run_fixed_gather.template operator()<TYPE_DATE, int32_t>(
+                [](const DateValue& v) { return v._julian - date::UNIX_EPOCH_JULIAN; });
+        return true;
+    case TYPE_TIME:
+        run_fixed_gather.template operator()<TYPE_TIME, int64_t>(
+                [](double v) { return static_cast<int64_t>(v * 1000000); });
+        return true;
+    case TYPE_DATETIME: {
+        const auto& logical_type = _root->logical_type();
+        const bool convert_int64_to_utc =
+                logical_type != nullptr && logical_type->is_timestamp() &&
+                std::static_pointer_cast<const ::parquet::TimestampLogicalType>(logical_type)->is_adjusted_to_utc() &&
+                (_ctz != cctz::utc_time_zone());
+        if (!_use_int96_timestamp_encoding && !convert_int64_to_utc) {
+            run_fixed_gather.template operator()<TYPE_DATETIME, int64_t>([](const TimestampValue& tv) {
+                const Timestamp ts = tv._timestamp;
+                int64_t value = timestamp::to_julian(ts);
+                value *= USECS_PER_DAY;
+                value += timestamp::to_time(ts);
+                value -= timestamp::UNIX_EPOCH_SECONDS * USECS_PER_SEC;
+                return value;
+            });
+            return true;
+        }
+        // INT96 or non-UTC TIMESTAMPTZ: fall back to chunk-level datetime conversion.
+        return false;
+    }
+    case TYPE_CHAR:
+    case TYPE_VARCHAR:
+        run_binary_gather.template operator()<TYPE_VARCHAR>();
+        return true;
+    case TYPE_BINARY:
+    case TYPE_VARBINARY:
+        run_binary_gather.template operator()<TYPE_VARBINARY>();
+        return true;
+    default:
+        return false;
+    }
 }
 
 Status LevelBuilder::_write_column_chunk(const LevelBuilderContext& ctx, const TypeDescriptor& type_desc,

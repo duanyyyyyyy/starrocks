@@ -159,7 +159,9 @@ StatusOr<std::unique_ptr<ConnectorSink>> IcebergChunkSinkProvider::create_sink(i
                 std::make_shared<BufferPartitionChunkWriterContext>(BufferPartitionChunkWriterContext{
                         {file_writer_factory, location_provider, ctx->max_file_size, partition_columns.empty()},
                         runtime_state,
-                        memtable_executor});
+                        memtable_executor,
+                        column_evaluators,
+                        ctx->sort_ordering});
         partition_chunk_writer_factory =
                 std::make_unique<BufferPartitionChunkWriterFactory>(partition_chunk_writer_ctx);
     }

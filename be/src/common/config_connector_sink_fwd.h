@@ -42,4 +42,8 @@ CONF_mInt32(connector_sink_memtable_max_inflight_flushes, "1");
 // Thread count for the dedicated connector sink MemTable flush compute pool (0 = CpuInfo::num_cores()).
 CONF_Int32(connector_sink_memtable_flush_threads, "0");
 
+// Maximum parallel column encoding threads per large Parquet row group in connector sink MemTable flushes
+// (0 = auto up to 8 threads, 1 = disabled).
+CONF_mInt32(connector_sink_memtable_column_encode_threads, "0");
+
 } // namespace starrocks::config

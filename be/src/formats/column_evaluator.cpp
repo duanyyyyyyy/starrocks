@@ -89,6 +89,10 @@ StatusOr<ColumnPtr> ColumnExprEvaluator::evaluate(Chunk* chunk) {
     return _expr_ctx->evaluate(chunk);
 }
 
+bool ColumnExprEvaluator::is_slot_ref() const {
+    return _expr_ctx != nullptr && _expr_ctx->root() != nullptr && _expr_ctx->root()->is_slotref();
+}
+
 std::vector<std::unique_ptr<ColumnEvaluator>> ColumnSlotIdEvaluator::from_types(
         const std::vector<TypeDescriptor>& types) {
     std::vector<std::unique_ptr<ColumnEvaluator>> es;

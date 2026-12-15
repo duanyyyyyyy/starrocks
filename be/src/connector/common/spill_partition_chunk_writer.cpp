@@ -141,9 +141,9 @@ SpillPartitionChunkWriter::SpillPartitionChunkWriter(std::string partition,
     _unmergeable_slot = ctx->unmergeable_slot;
     _memtable_executor = ctx->memtable_executor;
     _writer_id = generate_uuid();
-    _spill_mode = _sort_ordering != nullptr;
-    _use_memtable = (_sort_ordering == nullptr) && config::enable_connector_sink_memtable &&
-                    _file_writer_factory != nullptr && _file_writer_factory->preferred_memtable_bytes() > 0;
+    _use_memtable = config::enable_connector_sink_memtable && _file_writer_factory != nullptr &&
+                    _file_writer_factory->preferred_memtable_bytes() > 0;
+    _spill_mode = (_sort_ordering != nullptr) && !_use_memtable;
 }
 
 SpillPartitionChunkWriter::~SpillPartitionChunkWriter() {
@@ -183,7 +183,9 @@ Status SpillPartitionChunkWriter::init() {
         auto memtable_ctx = std::make_shared<BufferPartitionChunkWriterContext>(BufferPartitionChunkWriterContext{
                 {_file_writer_factory, _location_provider, _max_file_size, _is_default_partition},
                 _state,
-                _memtable_executor});
+                _memtable_executor,
+                _column_evaluators,
+                _sort_ordering});
         _memtable_writer = std::make_unique<MemTablePartitionChunkWriter>(_partition, _partition_field_null_list,
                                                                           std::move(memtable_ctx));
         _memtable_writer->set_io_poller(_io_poller);
@@ -472,6 +474,58 @@ Status SpillPartitionChunkWriter::_flush_to_file() {
         for (auto& chunk : _chunks) {
             RETURN_IF_ERROR(_flush_chunk(chunk.get(), false));
         }
+    } else if (_file_writer_factory != nullptr && _file_writer_factory->preferred_memtable_bytes() > 0 &&
+               config::enable_connector_sink_memtable) {
+        RETURN_IF_ERROR(create_file_writer_if_needed());
+        if (_file_writer->supports_batch_write()) {
+            std::vector<ChunkPtr> chunks_vec(_chunks.begin(), _chunks.end());
+            std::vector<ColumnEvaluator*> key_eval_ptrs;
+            if (_column_evaluators != nullptr) {
+                key_eval_ptrs.reserve(_sort_ordering->sort_key_idxes.size());
+                for (uint32_t idx : _sort_ordering->sort_key_idxes) {
+                    if (idx >= _column_evaluators->size()) {
+                        return Status::InternalError(
+                                fmt::format("sort key index {} out of range for {} column evaluators", idx,
+                                            _column_evaluators->size()));
+                    }
+                    key_eval_ptrs.push_back((*_column_evaluators)[idx].get());
+                }
+            }
+            Permutation perm;
+            {
+                SCOPED_TIMER(_sink_profile ? _sink_profile->sort_timer : nullptr);
+                RETURN_IF_ERROR(sort_chunks_to_permutation(chunks_vec, *_sort_ordering, key_eval_ptrs,
+                                                           _state->cancelled_ref(), &perm));
+            }
+            const int64_t preferred = _file_writer_factory->preferred_memtable_bytes();
+            const int64_t cfg_max = config::connector_sink_memtable_max_bytes;
+            const int64_t rg_target = (preferred > 0 && cfg_max > 0) ? std::min(preferred, cfg_max)
+                                                                     : std::max<int64_t>(preferred, cfg_max);
+            const int64_t sorted_rg_budget = rg_target > 0 ? rg_target * 3 : 0;
+            size_t rg_rows = perm.size();
+            if (sorted_rg_budget > 0 && _chunk_bytes_usage > sorted_rg_budget && !perm.empty()) {
+                const double avg_bytes_per_row =
+                        static_cast<double>(_chunk_bytes_usage) / static_cast<double>(perm.size());
+                if (avg_bytes_per_row > 0) {
+                    rg_rows = std::max<size_t>(4096, static_cast<size_t>(sorted_rg_budget / avg_bytes_per_row));
+                }
+            }
+            {
+                SCOPED_TIMER(_sink_profile ? _sink_profile->write_file_timer : nullptr);
+                for (size_t offset = 0; offset < perm.size(); offset += rg_rows) {
+                    const size_t n = std::min(rg_rows, perm.size() - offset);
+                    const std::span<const PermutationItem> slice(perm.data() + offset, n);
+                    RETURN_IF_ERROR(_file_writer->write_batch(chunks_vec, slice));
+                }
+            }
+            _chunks.clear();
+            _chunk_bytes_usage = 0;
+            return commit_file();
+        }
+        RETURN_IF_ERROR(_merge_chunks());
+        RETURN_IF_ERROR(_sort());
+        RETURN_IF_ERROR(_flush_chunk(_result_chunk.get(), true));
+        RETURN_IF_ERROR(commit_file());
     } else {
         RETURN_IF_ERROR(_merge_chunks());
         RETURN_IF_ERROR(_sort());

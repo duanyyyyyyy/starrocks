@@ -53,6 +53,10 @@ public:
 
     // requires inited
     virtual StatusOr<ColumnPtr> evaluate(Chunk* chunk) = 0;
+
+    // Returns true if evaluate() is a pure read-only slot lookup on the input Chunk with no
+    // shared mutable runtime state, safe for concurrent evaluation across distinct columns.
+    virtual bool is_slot_ref() const { return false; }
 };
 
 class ColumnExprEvaluator : public ColumnEvaluator {
@@ -71,6 +75,8 @@ public:
     TypeDescriptor type() const override;
 
     StatusOr<ColumnPtr> evaluate(Chunk* chunk) override;
+
+    bool is_slot_ref() const override;
 
 private:
     TExpr _expr;
@@ -94,6 +100,8 @@ public:
     TypeDescriptor type() const override { return _type; }
 
     StatusOr<ColumnPtr> evaluate(Chunk* chunk) override;
+
+    bool is_slot_ref() const override { return true; }
 
 private:
     SlotId _slot_id;

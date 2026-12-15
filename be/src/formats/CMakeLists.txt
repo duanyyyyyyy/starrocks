@@ -41,6 +41,7 @@ target_link_libraries(FormatCore PUBLIC
         FileSystem
         ChunkCore
         ColumnCore
+        ColumnSortCore
         Types
         Common
         Base

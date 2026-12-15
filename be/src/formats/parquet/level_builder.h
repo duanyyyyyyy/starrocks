@@ -36,12 +36,14 @@
 #include <algorithm>
 #include <functional>
 #include <memory>
+#include <span>
 #include <type_traits>
 #include <utility>
 #include <vector>
 
 #include "base/container/raw_container.h"
 #include "column/nullable_column.h"
+#include "column/sorting/sort_permute.h"
 #include "column/vectorized_fwd.h"
 #include "common/compiler_util.h"
 #include "common/status.h"
@@ -124,6 +126,16 @@ public:
     // The callback will be invoked for each leaf Array that is a descendant of array.  Each leaf array is
     // processed in a depth first traversal-order.
     Status write(const LevelBuilderContext& ctx, const ColumnPtr& col, const CallbackFunction& write_leaf_callback);
+
+    // Direct zero-copy fused gather for flat primitive single-leaf columns across multiple chunks
+    // ordered by `permutation`. Pre-extracts raw chunk data/null pointers once per column and
+    // gathers 4096-row L1-cache-resident slices directly into Parquet encoder scratch buffers
+    // (and builds ByteArray views directly over source chunk memory with zero string byte copy).
+    // Returns true if handled directly, or false if the caller should fall back to generic
+    // Column materialization (e.g. for nested types like ARRAY/MAP/STRUCT/JSON/VARIANT).
+    StatusOr<bool> write_by_permutation(std::span<const Column* const> raw_cols,
+                                        std::span<const PermutationItem> permutation,
+                                        const CallbackFunction& write_leaf_callback);
 
     static constexpr size_t kMaxRetainedScratchBytesPerBuffer = 256 * 1024;
 
@@ -228,6 +240,7 @@ private:
     raw::RawVector<AlignedScratchSlot> _scratch_values;
     raw::RawVector<uint64_t> _scratch_flba;
     raw::RawVector<uint8_t> _scratch_null_bitset;
+    raw::RawVector<uint8_t> _scratch_null_bytes;
     raw::RawVector<int16_t> _leaf_def_levels;
     std::vector<int16_t> _all_ones_def_levels;
     raw::RawVector<int64_t> _scratch_day_seconds;
