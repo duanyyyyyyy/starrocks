@@ -86,7 +86,6 @@ protected:
     std::unique_ptr<PartitionChunkWriterFactory> _partition_chunk_writer_factory;
     RuntimeState* _state = nullptr;
     bool _support_null_partition{false};
-    std::vector<std::function<void()>> _rollback_actions;
 
     std::map<PartitionKey, PartitionChunkWriterPtr> _partition_chunk_writers;
     // passed to PartitionChunkWriterMemoryManager to check memory usage
@@ -97,6 +96,9 @@ protected:
     Status _status;
     RuntimeProfile* _profile = nullptr;
     ConnectorSinkProfile* _sink_profile = nullptr;
+
+private:
+    std::vector<std::function<void()>> _rollback_actions;
 };
 
 } // namespace starrocks::connector

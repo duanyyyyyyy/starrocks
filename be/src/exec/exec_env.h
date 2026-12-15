@@ -138,6 +138,9 @@ public:
     const AdminServices& admin_services() const { return _admin_services; }
 
     connector::ConnectorSinkSpillExecutor* connector_sink_spill_executor() { return _connector_sink_spill_executor; }
+    connector::ConnectorSinkMemTableExecutor* connector_sink_memtable_executor() {
+        return _connector_sink_memtable_executor;
+    }
 
     void set_runtime_filter_services(RuntimeFilterSender* sender, RuntimeFilterQueryLifecycle* query_lifecycle);
     MemTracker* query_pool_mem_tracker() { return _runtime_env->query_pool_mem_tracker(); }
@@ -176,6 +179,7 @@ private:
     [[maybe_unused]] StorageEngine* _storage_engine = nullptr;
 
     connector::ConnectorSinkSpillExecutor* _connector_sink_spill_executor = nullptr;
+    connector::ConnectorSinkMemTableExecutor* _connector_sink_memtable_executor = nullptr;
 
     RuntimeFilterSender* _runtime_filter_sender = nullptr;
     RuntimeFilterQueryLifecycle* _runtime_filter_query_lifecycle = nullptr;

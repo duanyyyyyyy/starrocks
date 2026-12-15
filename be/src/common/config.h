@@ -2771,6 +2771,14 @@ CONF_mDouble(connector_sink_mem_low_watermark_ratio, "0.1");
 CONF_mDouble(connector_sink_mem_urgent_space_ratio, "0.05");
 // Whether enable spill intermediate data for connector sink.
 CONF_mBool(enable_connector_sink_spill, "true");
+// Whether enable MemTable buffering and asynchronous column-at-a-time row group flushing for connector Parquet sinks.
+CONF_mBool(enable_connector_sink_memtable, "true");
+// Maximum uncompressed chunk bytes buffered in a single connector sink MemTable before sealing and flushing.
+CONF_mInt64(connector_sink_memtable_max_bytes, "134217728"); // 128MB
+// Maximum number of in-flight asynchronous MemTable flush batches per partition writer.
+CONF_mInt32(connector_sink_memtable_max_inflight_flushes, "1");
+// Thread count for the dedicated connector sink MemTable flush compute pool (0 = CpuInfo::num_cores()).
+CONF_Int32(connector_sink_memtable_flush_threads, "0");
 
 // .crm file can be removed after 1day.
 CONF_mInt32(unused_crm_file_threshold_second, "86400" /** 1day **/);

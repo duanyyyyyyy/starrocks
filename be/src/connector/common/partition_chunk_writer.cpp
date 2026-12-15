@@ -48,6 +48,10 @@ Status PartitionChunkWriter::create_file_writer_if_needed() {
 
         FAIL_POINT_TRIGGER_EXECUTE(parquet_chunk_writer_init_failed,
                                    { return Status::InternalError("Create file writer failed due to fail point"); });
+        {
+            std::lock_guard<std::mutex> l(_status_mutex);
+            _current_filename = path;
+        }
         _io_poller->enqueue(_out_stream);
     }
     return Status::OK();
@@ -56,6 +60,11 @@ Status PartitionChunkWriter::create_file_writer_if_needed() {
 Status PartitionChunkWriter::status() const {
     std::lock_guard<std::mutex> l(_status_mutex);
     return _status;
+}
+
+std::string PartitionChunkWriter::current_filename() const {
+    std::lock_guard<std::mutex> l(_status_mutex);
+    return _current_filename.empty() ? _partition : _current_filename;
 }
 
 void PartitionChunkWriter::record_error(const Status& st) {
@@ -87,6 +96,10 @@ Status PartitionChunkWriter::abort(const Status& cause) {
         }
         _file_writer = nullptr;
         _out_stream = nullptr;
+        {
+            std::lock_guard<std::mutex> l(_status_mutex);
+            _current_filename.clear();
+        }
     }
     return status();
 }
@@ -111,6 +124,10 @@ Status PartitionChunkWriter::commit_file() {
     VLOG(3) << "commit to remote file, filename: " << (_out_stream ? _out_stream->filename() : _partition)
             << ", size: " << file_size;
     _out_stream = nullptr;
+    {
+        std::lock_guard<std::mutex> l(_status_mutex);
+        _current_filename.clear();
+    }
     return io_status;
 }
 

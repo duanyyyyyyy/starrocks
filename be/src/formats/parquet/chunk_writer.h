@@ -68,7 +68,15 @@ public:
 
     ~ChunkWriter();
 
+    void reset(::parquet::RowGroupWriter* rg_writer);
+
+    bool has_active_row_group() const { return _rg_writer != nullptr; }
+
+    Status validate_required_columns(const std::vector<ChunkPtr>& chunks);
+
     Status write(Chunk* chunk);
+
+    Status write_columns(const std::vector<ChunkPtr>& chunks, bool all_single_leaf_columns);
 
     void close();
 

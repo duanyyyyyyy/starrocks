@@ -71,6 +71,32 @@ protected:
     int calc_max_thread_num() override;
 };
 
+// Dedicated compute thread pool for connector sink MemTable encoding and row-group flushing.
+// Kept separate from pipeline_sink_io_pool so CPU encoding never starves async storage uploads.
+class ConnectorSinkMemTableExecutor : public ConnectorSinkExecutor {
+public:
+    ConnectorSinkMemTableExecutor() : ConnectorSinkExecutor("conn_sink_memtable") {}
+
+    Status init() override;
+
+protected:
+    int calc_max_thread_num() override;
+};
+
+class MemTableFlushTask final : public Runnable {
+public:
+    MemTableFlushTask(std::function<void()> flush_func, MemTracker* mem_tracker)
+            : _flush_func(std::move(flush_func)), _mem_tracker(mem_tracker) {}
+
+    ~MemTableFlushTask() override = default;
+
+    void run() override;
+
+private:
+    std::function<void()> _flush_func;
+    MemTracker* _mem_tracker;
+};
+
 class ChunkSpillTask final : public Runnable {
 public:
     ChunkSpillTask(LoadChunkSpiller* load_chunk_spiller, ChunkPtr chunk, MemTracker* mem_tracker,

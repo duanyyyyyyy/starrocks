@@ -48,6 +48,8 @@ public:
 
     int64_t writer_occupied_memory() const override { return _writer_occupied_memory.load(); }
 
+    bool has_inflight_backpressure() const override;
+
 private:
     // One or more references to writer lists owned by sink operator(s).
     std::vector<std::vector<PartitionChunkWriterPtr>*> _candidate_lists;

@@ -50,6 +50,9 @@ bool SinkMemoryManager::can_accept_more_input(SinkOperatorMemoryManager* child_m
     if (!_apply_on_mem_tracker(child_manager, _query_tracker)) {
         return false;
     }
+    if (child_manager != nullptr && child_manager->has_inflight_backpressure()) {
+        return false;
+    }
     return true;
 }
 

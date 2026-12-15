@@ -21,11 +21,13 @@
 #include "column/chunk_factory.h"
 #include "column/field.h"
 #include "column/schema.h"
+#include "common/config_connector_sink_fwd.h"
 #include "common/config_exec_fwd.h"
 #include "compute_env/load_spill/load_chunk_spiller.h"
 #include "compute_env/load_spill/load_spill_block_manager.h"
 #include "compute_env/load_spill/load_spill_block_merge_executor.h"
 #include "connector/common/connector_sink_executor.h"
+#include "connector/common/memtable_partition_chunk_writer.h"
 #include "connector/common/partition_chunk_writer.h"
 #include "formats/file_writer.h"
 #include "formats/io/async_flush_output_stream.h"
@@ -137,11 +139,15 @@ SpillPartitionChunkWriter::SpillPartitionChunkWriter(std::string partition,
     _block_merge_token = executor->create_token();
     _tuple_desc = ctx->tuple_desc;
     _unmergeable_slot = ctx->unmergeable_slot;
+    _memtable_executor = ctx->memtable_executor;
     _writer_id = generate_uuid();
     _spill_mode = _sort_ordering != nullptr;
+    _use_memtable = (_sort_ordering == nullptr) && config::enable_connector_sink_memtable &&
+                    _file_writer_factory != nullptr && _file_writer_factory->preferred_memtable_bytes() > 0;
 }
 
 SpillPartitionChunkWriter::~SpillPartitionChunkWriter() {
+    _memtable_writer.reset();
     if (_chunk_spill_token) {
         _chunk_spill_token->shutdown();
     }
@@ -173,12 +179,28 @@ Status SpillPartitionChunkWriter::init() {
             std::make_unique<LoadSpillBlockManager>(_state->query_id(), _writer_id, root_location, _fs, spill_dir_mgr);
     RETURN_IF_ERROR(_load_spill_block_mgr->init());
     _load_chunk_spiller = std::make_unique<LoadChunkSpiller>(_load_spill_block_mgr.get(), _state->runtime_profile());
+    if (_use_memtable) {
+        auto memtable_ctx = std::make_shared<BufferPartitionChunkWriterContext>(BufferPartitionChunkWriterContext{
+                {_file_writer_factory, _location_provider, _max_file_size, _is_default_partition},
+                _state,
+                _memtable_executor});
+        _memtable_writer = std::make_unique<MemTablePartitionChunkWriter>(_partition, _partition_field_null_list,
+                                                                          std::move(memtable_ctx));
+        _memtable_writer->set_io_poller(_io_poller);
+        _memtable_writer->set_commit_callback(_commit_callback);
+        _memtable_writer->set_error_handler([this](const Status& st) { _handle_err(st); });
+        _memtable_writer->set_sink_profile(_sink_profile);
+        return _memtable_writer->init();
+    }
     RETURN_IF_ERROR(create_file_writer_if_needed());
     return Status::OK();
 }
 
 Status SpillPartitionChunkWriter::write(const ChunkPtr& chunk) {
     RETURN_IF_ERROR(status());
+    if (!_spill_mode && _memtable_writer != nullptr) {
+        return _memtable_writer->write(chunk);
+    }
     RETURN_IF_ERROR(create_file_writer_if_needed());
     if (!_spill_mode) {
         return _write_chunk(chunk.get());
@@ -204,6 +226,12 @@ Status SpillPartitionChunkWriter::write(const ChunkPtr& chunk) {
 
 Status SpillPartitionChunkWriter::flush() {
     RETURN_IF_ERROR(status());
+    if (!_spill_mode && _memtable_writer != nullptr) {
+        RETURN_IF_ERROR(_memtable_writer->flush());
+        // Spilling needs the merge chunk: without it, keep committing files to release memory.
+        _spill_mode = _unmergeable_slot == nullptr;
+        return Status::OK();
+    }
     RETURN_IF(!_file_writer && _chunks.empty(), Status::OK());
     // Change to spill mode if memory is insufficent.
     if (!_spill_mode) {
@@ -215,6 +243,9 @@ Status SpillPartitionChunkWriter::flush() {
 }
 
 Status SpillPartitionChunkWriter::wait_flush() {
+    if (_memtable_writer != nullptr) {
+        _handle_err(_memtable_writer->wait_flush());
+    }
     // A spill that a shutdown dropped lost its chunks. Report it through the error handler, like the merge does, so
     // that the sink fails while finish() still runs and closes the output stream: returning the error here would
     // skip finish() and leave the driver waiting on a stream nobody closes.
@@ -226,8 +257,51 @@ bool SpillPartitionChunkWriter::has_spilled_data() const {
     return _has_spill_submitted || (_load_chunk_spiller != nullptr && !_load_chunk_spiller->empty());
 }
 
+int64_t SpillPartitionChunkWriter::get_written_bytes() {
+    if (!_spill_mode && _memtable_writer != nullptr) {
+        return _memtable_writer->get_written_bytes();
+    }
+    int64_t bytes = _memtable_writer != nullptr ? _memtable_writer->get_written_bytes() : 0;
+    if (_file_writer != nullptr) {
+        bytes += _chunk_bytes_usage + _spilling_bytes_usage.load(std::memory_order_relaxed) +
+                 _file_writer->get_written_bytes();
+    } else if (_spill_mode) {
+        bytes += _chunk_bytes_usage + _spilling_bytes_usage.load(std::memory_order_relaxed);
+    }
+    return bytes;
+}
+
+int64_t SpillPartitionChunkWriter::get_flushable_bytes() {
+    if (!_spill_mode && _memtable_writer != nullptr) {
+        return _memtable_writer->get_flushable_bytes();
+    }
+    const int64_t writer_bytes = _file_writer ? _file_writer->get_allocated_bytes() : 0;
+    if (!_spill_mode) {
+        return writer_bytes;
+    }
+    return _chunk_bytes_usage + writer_bytes;
+}
+
+int64_t SpillPartitionChunkWriter::get_inflight_flush_bytes() const {
+    return _memtable_writer != nullptr ? _memtable_writer->get_inflight_flush_bytes() : 0;
+}
+
+bool SpillPartitionChunkWriter::has_inflight_backpressure() const {
+    return !_spill_mode && _memtable_writer != nullptr && _memtable_writer->has_inflight_backpressure();
+}
+
+std::string SpillPartitionChunkWriter::current_filename() const {
+    if (!_spill_mode && _memtable_writer != nullptr) {
+        return _memtable_writer->current_filename();
+    }
+    return PartitionChunkWriter::current_filename();
+}
+
 Status SpillPartitionChunkWriter::abort(const Status& cause) {
     record_error(cause);
+    if (_memtable_writer != nullptr) {
+        (void)_memtable_writer->abort(cause);
+    }
     _chunks.clear();
     _chunk_bytes_usage = 0;
     _result_chunk.reset();
@@ -240,6 +314,15 @@ Status SpillPartitionChunkWriter::finish() {
     }
     // If no chunks have been spilled, flush data to remote file directly.
     if (!has_spilled_data()) {
+        if (!_spill_mode && _memtable_writer != nullptr) {
+            return _memtable_writer->finish();
+        }
+        if (_memtable_writer != nullptr) {
+            Status st = _memtable_writer->wait_flush();
+            if (!st.ok()) {
+                return abort(st);
+            }
+        }
         VLOG(2) << "flush to remote directly when finish, query_id: " << print_id(_state->query_id())
                 << ", writer_id: " << print_id(_writer_id);
         Status st = _flush_to_file();
@@ -273,6 +356,9 @@ Status SpillPartitionChunkWriter::finish() {
 const int64_t SpillPartitionChunkWriter::kWaitMilliseconds = 10;
 
 bool SpillPartitionChunkWriter::is_finished() {
+    if (_memtable_writer != nullptr && !_memtable_writer->is_finished()) {
+        return false;
+    }
     auto spilled = _chunk_spill_token->wait_for(MonoDelta::FromMilliseconds(kWaitMilliseconds));
     if (!spilled.idle) {
         return false;
@@ -291,6 +377,9 @@ bool SpillPartitionChunkWriter::is_finished() {
 Status SpillPartitionChunkWriter::merge_blocks() {
     SCOPED_TIMER(_sink_profile ? _sink_profile->merge_blocks_timer : nullptr);
     RETURN_IF_ERROR(status());
+    if (_memtable_writer != nullptr) {
+        RETURN_IF_ERROR(_memtable_writer->wait_flush());
+    }
     // Merging without the spill tasks a shutdown dropped would lose their chunks.
     RETURN_IF_ERROR(_chunk_spill_token->wait());
     RETURN_IF_ERROR(status());
@@ -355,9 +444,9 @@ Status SpillPartitionChunkWriter::_spill() {
             // the writer/merge lifecycle and can silently produce unsorted or partial output.
             _handle_err(res.status());
         } else {
-            VLOG(3) << "spill chunk data, filename: " << (out_stream() ? out_stream()->filename() : _partition)
-                    << ", size: " << chunk->bytes_usage() << ", rows: " << chunk->num_rows()
-                    << ", partition: " << _partition << ", writer_id: " << _writer_id;
+            VLOG(3) << "spill chunk data, filename: " << current_filename() << ", size: " << chunk->bytes_usage()
+                    << ", rows: " << chunk->num_rows() << ", partition: " << _partition
+                    << ", writer_id: " << _writer_id;
         }
         _spilling_bytes_usage.fetch_sub(chunk->bytes_usage(), std::memory_order_relaxed);
     };

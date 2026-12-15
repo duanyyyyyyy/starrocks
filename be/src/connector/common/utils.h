@@ -15,6 +15,7 @@
 #pragma once
 
 #include <map>
+#include <mutex>
 #include <string>
 #include <utility>
 
@@ -83,14 +84,35 @@ public:
                 std::move(file_suffix));
     }
 
+    LocationProvider(LocationProvider&& other)
+            : _base_path(other._base_path),
+              _file_name_stem(other._file_name_stem),
+              _file_name_suffix(other._file_name_suffix) {
+        std::lock_guard<std::mutex> l(other._mutex);
+        _index = other._index;
+        _partition2index = std::move(other._partition2index);
+    }
+
     // location = base_path/partition/{file_name_stem}{index}.file_suffix
     std::string get(const std::string& partition) {
+        int index = 0;
+        {
+            std::lock_guard<std::mutex> l(_mutex);
+            index = _partition2index[partition]++;
+        }
         return fmt::format("{}/{}/{}{}.{}", _base_path, PathUtils::remove_trailing_slash(partition), _file_name_stem,
-                           _partition2index[partition]++, _file_name_suffix);
+                           index, _file_name_suffix);
     }
 
     // location = base_path/{file_name_stem}{index}.file_suffix
-    std::string get() { return fmt::format("{}/{}{}.{}", _base_path, _file_name_stem, _index++, _file_name_suffix); }
+    std::string get() {
+        int index = 0;
+        {
+            std::lock_guard<std::mutex> l(_mutex);
+            index = _index++;
+        }
+        return fmt::format("{}/{}{}.{}", _base_path, _file_name_stem, index, _file_name_suffix);
+    }
 
     std::string root_location(const std::string& partition) {
         return fmt::format("{}/{}", _base_path, PathUtils::remove_trailing_slash(partition));
@@ -108,6 +130,7 @@ private:
     const std::string _base_path;
     const std::string _file_name_stem;
     const std::string _file_name_suffix;
+    mutable std::mutex _mutex;
     int _index = 0;
     std::map<std::string, int> _partition2index;
 };

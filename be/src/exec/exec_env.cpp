@@ -150,6 +150,7 @@ void ExecEnv::_refresh_service_contexts() {
     _runtime_services.load_spill_block_merge_executor =
             _compute_env == nullptr ? nullptr : _compute_env->load_spill_block_merge_executor();
     _runtime_services.connector_sink_spill_executor = _connector_sink_spill_executor;
+    _runtime_services.connector_sink_memtable_executor = _connector_sink_memtable_executor;
     _runtime_services.diagnose_daemon = runtime_env->diagnose_daemon();
 
     _agent_services.agent_server = _agent_server;
@@ -219,6 +220,9 @@ Status ExecEnv::init(ProcessMetricsRegistry* process_metrics_registry, RuntimeEn
 
     _connector_sink_spill_executor = new connector::ConnectorSinkSpillExecutor();
     RETURN_IF_ERROR(_connector_sink_spill_executor->init());
+
+    _connector_sink_memtable_executor = new connector::ConnectorSinkMemTableExecutor();
+    RETURN_IF_ERROR(_connector_sink_memtable_executor->init());
 
     _runtime_filter_cache = new RuntimeFilterCache(8);
     RETURN_IF_ERROR(_runtime_filter_cache->init());
@@ -313,6 +317,7 @@ void ExecEnv::clear_query_contexts() {
 }
 
 void ExecEnv::destroy() {
+    delete_and_null(_connector_sink_memtable_executor);
     delete_and_null(_connector_sink_spill_executor);
     delete_and_null(_query_context_mgr);
 

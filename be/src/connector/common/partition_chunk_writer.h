@@ -51,7 +51,9 @@ class AsyncFlushStreamPoller;
 
 namespace starrocks::connector {
 
+class ConnectorSinkMemTableExecutor;
 class ConnectorSinkSpillExecutor;
+class MemTablePartitionChunkWriter;
 
 struct SortOrdering {
     std::vector<uint32_t> sort_key_idxes;
@@ -65,7 +67,10 @@ struct PartitionChunkWriterContext {
     bool is_default_partition = false;
 };
 
-struct BufferPartitionChunkWriterContext : PartitionChunkWriterContext {};
+struct BufferPartitionChunkWriterContext : PartitionChunkWriterContext {
+    RuntimeState* state = nullptr;
+    ConnectorSinkMemTableExecutor* memtable_executor = nullptr;
+};
 
 struct SpillPartitionChunkWriterContext : PartitionChunkWriterContext {
     std::shared_ptr<FileSystem> fs;
@@ -76,6 +81,7 @@ struct SpillPartitionChunkWriterContext : PartitionChunkWriterContext {
     std::shared_ptr<SortOrdering> sort_ordering;
     // A column the merge chunk cannot hold (e.g. VARIANT); set by SpillPartitionChunkWriterFactory::init.
     const SlotDescriptor* unmergeable_slot = nullptr;
+    ConnectorSinkMemTableExecutor* memtable_executor = nullptr;
 };
 
 class PartitionChunkWriter {
@@ -108,6 +114,12 @@ public:
     virtual int64_t get_written_bytes() = 0;
 
     virtual int64_t get_flushable_bytes() = 0;
+
+    virtual int64_t get_inflight_flush_bytes() const { return 0; }
+
+    virtual bool has_inflight_backpressure() const { return false; }
+
+    virtual std::string current_filename() const;
 
     const std::string& partition() const { return _partition; }
 
@@ -150,6 +162,7 @@ protected:
     ConnectorSinkProfile* _sink_profile = nullptr;
     mutable std::mutex _status_mutex;
     Status _status;
+    std::string _current_filename;
 };
 
 class BufferPartitionChunkWriter final : public PartitionChunkWriter {
@@ -198,21 +211,15 @@ public:
 
     bool is_finished() override;
 
-    int64_t get_written_bytes() override {
-        if (!_file_writer) {
-            return 0;
-        }
-        return _chunk_bytes_usage + _spilling_bytes_usage.load(std::memory_order_relaxed) +
-               _file_writer->get_written_bytes();
-    }
+    int64_t get_written_bytes() override;
 
-    int64_t get_flushable_bytes() override {
-        const int64_t writer_bytes = _file_writer ? _file_writer->get_allocated_bytes() : 0;
-        if (!_spill_mode) {
-            return writer_bytes;
-        }
-        return _chunk_bytes_usage + writer_bytes;
-    }
+    int64_t get_flushable_bytes() override;
+
+    int64_t get_inflight_flush_bytes() const override;
+
+    bool has_inflight_backpressure() const override;
+
+    std::string current_filename() const override;
 
     Status merge_blocks();
 
@@ -258,7 +265,10 @@ private:
     std::unordered_map<int, int> _col_index_map; // input chunk column index -> materialized chunk column index
     bool _spill_mode = false;
     bool _has_spill_submitted = false;
+    bool _use_memtable = false;
     const SlotDescriptor* _unmergeable_slot = nullptr;
+    ConnectorSinkMemTableExecutor* _memtable_executor = nullptr;
+    std::unique_ptr<MemTablePartitionChunkWriter> _memtable_writer;
 
     static const int64_t kWaitMilliseconds;
 };
@@ -283,11 +293,7 @@ public:
 
     Status init() override { return _ctx->file_writer_factory->init(); }
 
-    PartitionChunkWriterPtr create(std::string partition,
-                                   std::vector<int8_t> partition_field_null_list) const override {
-        return std::make_shared<BufferPartitionChunkWriter>(std::move(partition), std::move(partition_field_null_list),
-                                                            _ctx);
-    }
+    PartitionChunkWriterPtr create(std::string partition, std::vector<int8_t> partition_field_null_list) const override;
 
 private:
     std::shared_ptr<BufferPartitionChunkWriterContext> _ctx;

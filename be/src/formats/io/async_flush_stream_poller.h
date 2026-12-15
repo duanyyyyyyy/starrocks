@@ -16,6 +16,7 @@
 
 #include <deque>
 #include <future>
+#include <mutex>
 
 #include "common/status.h"
 #include "formats/io/async_flush_output_stream.h"
@@ -49,6 +50,7 @@ private:
         std::future<Status> async_status;
     };
 
+    std::mutex _mutex;
     std::deque<StreamWithStatus> _queue;
 };
 

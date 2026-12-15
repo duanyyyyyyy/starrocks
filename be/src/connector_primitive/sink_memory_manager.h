@@ -41,6 +41,9 @@ public:
 
     // thread-safe
     virtual int64_t writer_occupied_memory() const = 0;
+
+    // Non-blocking backpressure hint (e.g., when a writer's async MemTable flush queue is full).
+    virtual bool has_inflight_backpressure() const { return false; }
 };
 
 /// 1. manage all sink operators in a query

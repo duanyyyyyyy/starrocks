@@ -59,7 +59,7 @@ bool PartitionChunkWriterMemoryManager::kill_victim() {
 
     // The flush will decrease the writer flushable memory bytes, so it usually
     // will not be choosed in a short time.
-    const std::string filename = victim->out_stream() ? victim->out_stream()->filename() : victim->partition();
+    const std::string filename = victim->current_filename();
     size_t flush_bytes = victim->get_flushable_bytes();
     const auto result = victim->flush();
     LOG(INFO) << "kill victim: " << filename << ", result: " << result << ", flushable_bytes: " << flush_bytes;
@@ -68,8 +68,30 @@ bool PartitionChunkWriterMemoryManager::kill_victim() {
 
 int64_t PartitionChunkWriterMemoryManager::update_releasable_memory() {
     int64_t releasable_memory = _io_poller->releasable_memory();
+    for (auto* candidates : _candidate_lists) {
+        if (candidates == nullptr) {
+            continue;
+        }
+        for (auto& writer : *candidates) {
+            releasable_memory += writer->get_inflight_flush_bytes();
+        }
+    }
     _releasable_memory.store(releasable_memory);
     return releasable_memory;
+}
+
+bool PartitionChunkWriterMemoryManager::has_inflight_backpressure() const {
+    for (auto* candidates : _candidate_lists) {
+        if (candidates == nullptr) {
+            continue;
+        }
+        for (const auto& writer : *candidates) {
+            if (writer->has_inflight_backpressure()) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 int64_t PartitionChunkWriterMemoryManager::update_writer_occupied_memory() {

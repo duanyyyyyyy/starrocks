@@ -36,8 +36,8 @@ ConnectorSinkOperator::ConnectorSinkOperator(OperatorFactory* factory, int32_t i
                                              std::shared_ptr<connector::SinkMemoryManager> sink_mem_mgr,
                                              FragmentContext* fragment_context, std::atomic<int32_t>& num_sinkers)
         : Operator(factory, id, "connector_sink", plan_node_id, false, driver_sequence),
-          _connector_sink(std::move(connector_sink)),
           _io_poller(std::make_unique<formats::AsyncFlushStreamPoller>()),
+          _connector_sink(std::move(connector_sink)),
           _sink_mem_mgr(std::move(sink_mem_mgr)),
           _fragment_context(fragment_context),
           _num_sinkers(num_sinkers) {}
@@ -94,11 +94,16 @@ bool ConnectorSinkOperator::is_finished() const {
     bool ret;
     {
         SCOPED_THREAD_LOCAL_MEM_TRACKER_SETTER(runtime_state->instance_mem_tracker());
+        // Check _connector_sink->is_finished() before polling _io_poller: background flush/merge
+        // workers lazily create and enqueue new AsyncFlushOutputStreams onto _io_poller, so
+        // polling _io_poller first could observe an empty queue right before a worker enqueues a
+        // stream and completes, tearing down the operator while async I/O is still in flight.
+        const bool sink_finished = _connector_sink->is_finished();
         std::tie(status, finished) = _io_poller->poll();
         if (status.ok()) {
             status = _connector_sink->status();
         }
-        ret = finished && _connector_sink->is_finished();
+        ret = sink_finished && finished;
     }
     if (!status.ok()) {
         LOG(WARNING) << "cancel fragment: " << status;

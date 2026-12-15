@@ -18,6 +18,7 @@
 #include <gtest/gtest-param-test.h>
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <future>
 #include <thread>
 
@@ -127,6 +128,51 @@ TEST_F(FileChunkSinkTest, test_callback) {
 
         EXPECT_EQ(_runtime_state->num_rows_load_sink(), 100);
     }
+}
+
+TEST_F(FileChunkSinkTest, test_concurrent_callback_on_commit) {
+    std::vector<std::string> partition_column_names = {"k1"};
+    std::vector<std::unique_ptr<ColumnEvaluator>> partition_column_evaluators =
+            ColumnSlotIdEvaluator::from_types({TYPE_VARCHAR_DESC});
+    auto mock_writer_factory = std::make_shared<MockFileWriterFactory>();
+    auto location_provider = std::make_shared<LocationProvider>("base_path", "ffffff", 0, 0, "parquet");
+    auto partition_chunk_writer_ctx = std::make_shared<BufferPartitionChunkWriterContext>(
+            BufferPartitionChunkWriterContext{{mock_writer_factory, location_provider, 100, false}});
+    auto partition_chunk_writer_factory =
+            std::make_unique<BufferPartitionChunkWriterFactory>(partition_chunk_writer_ctx);
+    auto sink = std::make_unique<FileChunkSink>(partition_column_names, std::move(partition_column_evaluators),
+                                                std::move(partition_chunk_writer_factory), _runtime_state.get());
+    sink->init_profile();
+
+    constexpr int kThreads = 16;
+    constexpr int kCommitsPerThread = 100;
+    std::atomic<int> rollback_count{0};
+    std::vector<std::thread> threads;
+    threads.reserve(kThreads);
+    for (int t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&, t]() {
+            auto rollback_action = [&rollback_count]() { rollback_count.fetch_add(1, std::memory_order_relaxed); };
+            for (int i = 0; i < kCommitsPerThread; ++i) {
+                sink->callback_on_commit(CommitResult{
+                        .file_result =
+                                {
+                                        .io_status = Status::OK(),
+                                        .format = formats::PARQUET,
+                                        .file_statistics = {.record_count = 1, .file_size = 64},
+                                        .location = fmt::format("path/to/dir/file_{}_{}.parquet", t, i),
+                                        .rollback_action = rollback_action,
+                                },
+                });
+            }
+        });
+    }
+    for (auto& th : threads) {
+        th.join();
+    }
+
+    EXPECT_EQ(kThreads * kCommitsPerThread, _runtime_state->num_rows_load_sink());
+    sink->rollback();
+    EXPECT_EQ(kThreads * kCommitsPerThread, rollback_count.load());
 }
 
 TEST_F(FileChunkSinkTest, test_factory) {

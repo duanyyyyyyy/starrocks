@@ -56,8 +56,8 @@ public:
     Status push_chunk(RuntimeState* state, const ChunkPtr& chunk) override;
 
 private:
-    std::unique_ptr<connector::ConnectorSink> _connector_sink;
     std::unique_ptr<formats::AsyncFlushStreamPoller> _io_poller;
+    std::unique_ptr<connector::ConnectorSink> _connector_sink;
     std::shared_ptr<connector::SinkMemoryManager> _sink_mem_mgr;
 
     bool _no_more_input = false;
