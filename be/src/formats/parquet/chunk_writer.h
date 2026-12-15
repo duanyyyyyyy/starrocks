@@ -74,6 +74,8 @@ public:
 
     int64_t estimated_buffered_bytes() const;
 
+    int64_t retained_scratch_bytes() const;
+
 private:
     Status _ensure_initialized();
 

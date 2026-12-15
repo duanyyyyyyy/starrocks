@@ -143,4 +143,14 @@ int64_t ChunkWriter::estimated_buffered_bytes() const {
     return _rg_writer->total_compressed_bytes_written() + _rg_writer->total_compressed_bytes() + buffered_bytes;
 }
 
+int64_t ChunkWriter::retained_scratch_bytes() const {
+    int64_t bytes = 0;
+    for (const auto& builder : _level_builders) {
+        if (builder != nullptr) {
+            bytes += static_cast<int64_t>(builder->retained_scratch_bytes());
+        }
+    }
+    return bytes;
+}
+
 } // namespace starrocks::parquet

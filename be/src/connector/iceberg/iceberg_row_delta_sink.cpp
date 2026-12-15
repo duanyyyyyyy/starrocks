@@ -42,8 +42,11 @@ Status IcebergRowDeltaSink::init(formats::AsyncFlushStreamPoller* poller, Runtim
     RETURN_IF_ERROR(ColumnEvaluator::init(_partition_column_evaluators));
     RETURN_IF_ERROR(_partition_chunk_writer_factory->init());
 
-    RETURN_IF_ERROR(_delete_sink->init(poller, _profile, sink_mem_mgr));
-    RETURN_IF_ERROR(_data_sink->init(poller, _profile, sink_mem_mgr));
+    // Pass nullptr for sink_mem_mgr so sub-sinks do not register duplicate child managers
+    // with SinkMemoryManager; the single outer PartitionChunkWriterMemoryManager below
+    // tracks writers from both sub-sinks and the shared AsyncFlushStreamPoller once.
+    RETURN_IF_ERROR(_delete_sink->init(poller, _profile, nullptr));
+    RETURN_IF_ERROR(_data_sink->init(poller, _profile, nullptr));
 
     auto op_mem_mgr = std::make_unique<PartitionChunkWriterMemoryManager>();
     RETURN_IF_ERROR(op_mem_mgr->init(&_writers, _io_poller));
@@ -147,9 +150,10 @@ Status IcebergRowDeltaSink::add(const ChunkPtr& chunk) {
 }
 
 Status IcebergRowDeltaSink::finish() {
-    RETURN_IF_ERROR(_delete_sink->finish());
-    RETURN_IF_ERROR(_data_sink->finish());
-    return Status::OK();
+    Status delete_st = _delete_sink->finish();
+    Status data_st = _data_sink->finish();
+    RETURN_IF_ERROR(delete_st);
+    return data_st;
 }
 
 bool IcebergRowDeltaSink::is_finished() {

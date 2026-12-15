@@ -38,14 +38,15 @@ Status PartitionedConnectorChunkSink::init(formats::AsyncFlushStreamPoller* poll
                                            SinkMemoryManager* sink_mem_mgr) {
     _io_poller = poller;
     _profile = profile;
-    DCHECK(sink_mem_mgr != nullptr);
-    auto op_mem_mgr = std::make_unique<PartitionChunkWriterMemoryManager>();
     init_profile();
     RETURN_IF_ERROR(ColumnEvaluator::init(_partition_column_evaluators));
     RETURN_IF_ERROR(_partition_chunk_writer_factory->init());
-    RETURN_IF_ERROR(op_mem_mgr->init(&_writers, _io_poller));
-    _partition_writer_mem_mgr = op_mem_mgr.get();
-    _op_mem_mgr = sink_mem_mgr->register_child_manager(std::move(op_mem_mgr));
+    if (sink_mem_mgr != nullptr) {
+        auto op_mem_mgr = std::make_unique<PartitionChunkWriterMemoryManager>();
+        RETURN_IF_ERROR(op_mem_mgr->init(&_writers, _io_poller));
+        _partition_writer_mem_mgr = op_mem_mgr.get();
+        _op_mem_mgr = sink_mem_mgr->register_child_manager(std::move(op_mem_mgr));
+    }
     return Status::OK();
 }
 
@@ -123,15 +124,61 @@ Status PartitionedConnectorChunkSink::add(const ChunkPtr& chunk) {
 }
 
 Status PartitionedConnectorChunkSink::finish() {
-    // Flushing data to disk to make more memory space for subsequent merge operations.
+    Status finish_st;
+    // 1. Flush tail chunks only for writers that already spilled runs to disk.
     for (auto& [partition_key, writer] : _partition_chunk_writers) {
-        RETURN_IF_ERROR(writer->flush());
+        if (writer->has_spilled_data()) {
+            finish_st.update(writer->flush());
+        }
     }
-    for (auto& [partition_key, writer] : _partition_chunk_writers) {
-        RETURN_IF_ERROR(writer->wait_flush());
+    // 2. Finalize writers with no spilled runs directly in memory when healthy,
+    //    avoiding unnecessary disk spill and merge overhead while freeing their
+    //    buffered memory before merge tasks start.
+    if (finish_st.ok() && status().ok()) {
+        for (auto& [partition_key, writer] : _partition_chunk_writers) {
+            if (!writer->has_spilled_data()) {
+                finish_st.update(writer->finish());
+                if (!finish_st.ok()) {
+                    break;
+                }
+            }
+        }
     }
+    // 3. Wait for any in-flight tail spills on spilled writers.
     for (auto& [partition_key, writer] : _partition_chunk_writers) {
-        RETURN_IF_ERROR(writer->finish());
+        if (writer->has_spilled_data()) {
+            finish_st.update(writer->wait_flush());
+        }
+    }
+    finish_st.update(status());
+    if (!finish_st.ok()) {
+        // Abort all writers so every enqueued AsyncFlushOutputStream is closed (preventing
+        // ConnectorSinkOperator from waiting forever on _io_poller) and no partial files commit.
+        for (auto& [partition_key, writer] : _partition_chunk_writers) {
+            (void)writer->abort(finish_st);
+        }
+        return finish_st;
+    }
+    // 4. Start merge tasks for spilled writers.
+    std::vector<PartitionChunkWriter*> submitted_merge_writers;
+    for (auto& [partition_key, writer] : _partition_chunk_writers) {
+        if (!writer->has_spilled_data()) {
+            continue;
+        }
+        if (finish_st.ok()) {
+            finish_st.update(writer->finish());
+            if (finish_st.ok()) {
+                submitted_merge_writers.push_back(writer.get());
+            }
+        } else {
+            (void)writer->abort(finish_st);
+        }
+    }
+    if (!finish_st.ok()) {
+        for (auto* writer : submitted_merge_writers) {
+            writer->record_error(finish_st);
+        }
+        return finish_st;
     }
     return Status::OK();
 }
@@ -150,8 +197,13 @@ void PartitionedConnectorChunkSink::rollback() {
 }
 
 void PartitionedConnectorChunkSink::set_status(const Status& status) {
+    if (status.ok()) {
+        return;
+    }
     std::unique_lock<std::shared_mutex> wlck(_mutex);
-    _status = status;
+    if (_status.ok()) {
+        _status = status;
+    }
 }
 
 Status PartitionedConnectorChunkSink::status() {

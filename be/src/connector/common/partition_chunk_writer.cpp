@@ -53,19 +53,63 @@ Status PartitionChunkWriter::create_file_writer_if_needed() {
     return Status::OK();
 }
 
+Status PartitionChunkWriter::status() const {
+    std::lock_guard<std::mutex> l(_status_mutex);
+    return _status;
+}
+
+void PartitionChunkWriter::record_error(const Status& st) {
+    if (st.ok()) {
+        return;
+    }
+    bool first_error = false;
+    {
+        std::lock_guard<std::mutex> l(_status_mutex);
+        if (_status.ok()) {
+            _status = st;
+            first_error = true;
+        }
+    }
+    if (first_error && _error_handler != nullptr) {
+        _error_handler(st);
+    }
+}
+
+Status PartitionChunkWriter::abort(const Status& cause) {
+    record_error(cause);
+    if (_file_writer) {
+        auto file_result = _file_writer->close();
+        file_result.io_status.update(status());
+        CommitResult result{.file_result = std::move(file_result)};
+        result.set_partition_null_fingerprint(_commit_extra_data);
+        if (_commit_callback) {
+            _commit_callback(result);
+        }
+        _file_writer = nullptr;
+        _out_stream = nullptr;
+    }
+    return status();
+}
+
 Status PartitionChunkWriter::commit_file() {
     if (!_file_writer) {
-        return Status::OK();
+        return status();
     }
     SCOPED_TIMER(_sink_profile ? _sink_profile->commit_file_timer : nullptr);
     auto file_result = _file_writer->close();
+    if (Status sticky = status(); !sticky.ok()) {
+        file_result.io_status.update(sticky);
+    }
     const auto io_status = file_result.io_status;
     const auto file_size = file_result.file_statistics.file_size;
     CommitResult result{.file_result = std::move(file_result)};
     result.set_partition_null_fingerprint(_commit_extra_data);
-    _commit_callback(result);
+    if (_commit_callback) {
+        _commit_callback(result);
+    }
     _file_writer = nullptr;
-    VLOG(3) << "commit to remote file, filename: " << _out_stream->filename() << ", size: " << file_size;
+    VLOG(3) << "commit to remote file, filename: " << (_out_stream ? _out_stream->filename() : _partition)
+            << ", size: " << file_size;
     _out_stream = nullptr;
     return io_status;
 }
@@ -76,6 +120,7 @@ Status BufferPartitionChunkWriter::init() {
 }
 
 Status BufferPartitionChunkWriter::write(const ChunkPtr& chunk) {
+    RETURN_IF_ERROR(status());
     if (_file_writer && _file_writer->get_written_bytes() >= _max_file_size) {
         RETURN_IF_ERROR(commit_file());
     }
@@ -85,14 +130,20 @@ Status BufferPartitionChunkWriter::write(const ChunkPtr& chunk) {
 }
 
 Status BufferPartitionChunkWriter::flush() {
+    if (Status st = status(); !st.ok()) {
+        return abort(st);
+    }
     return commit_file();
 }
 
 Status BufferPartitionChunkWriter::wait_flush() {
-    return Status::OK();
+    return status();
 }
 
 Status BufferPartitionChunkWriter::finish() {
+    if (Status st = status(); !st.ok()) {
+        return abort(st);
+    }
     return commit_file();
 }
 

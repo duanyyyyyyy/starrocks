@@ -162,6 +162,7 @@ FileCommitResult ParquetFileWriter::close() {
         }
     }
 
+    _rowgroup_writer = nullptr;
     _writer = nullptr;
     return result;
 }
@@ -175,7 +176,12 @@ int64_t ParquetFileWriter::get_written_bytes() {
 }
 
 int64_t ParquetFileWriter::get_allocated_bytes() {
-    return _memory_pool->bytes_allocated();
+    int64_t arrow_bytes = _memory_pool->bytes_allocated();
+    if (auto* async_out = dynamic_cast<parquet::AsyncParquetOutputStream*>(_output_stream.get())) {
+        arrow_bytes = std::max<int64_t>(0, arrow_bytes - async_out->pinned_io_bytes());
+    }
+    int64_t scratch_bytes = _rowgroup_writer != nullptr ? _rowgroup_writer->retained_scratch_bytes() : 0;
+    return arrow_bytes + scratch_bytes;
 }
 
 int64_t ParquetFileWriter::get_flush_batch_size() {
@@ -237,56 +243,80 @@ FileStatistics ParquetFileWriter::_statistics(const ::parquet::FileMetaData* met
 
     // rowgroup split offsets
     file_statistics.split_offsets = parquet::ParquetUtils::collect_split_offsets(*meta_data);
+    if (meta_data->num_row_groups() == 0) {
+        return file_statistics;
+    }
 
-    // field_id -> column_stat
-    std::map<int32_t, std::shared_ptr<::parquet::Statistics>> column_stats;
     std::map<int32_t, int64_t> column_sizes;
     std::map<int32_t, int64_t> value_counts;
     std::map<int32_t, int64_t> null_value_counts;
     std::map<int32_t, std::string> lower_bounds;
     std::map<int32_t, std::string> upper_bounds;
-    bool has_null_count = false;
-    bool has_min_max = false;
 
-    // traverse stat of column chunk in each row group
+    // Arrow TypedStatistics::Merge() retains existing min/max when the other row group has no bounds
+    // (e.g. a byte array exceeding max_statistics_size). Track per-column completeness across all
+    // non-empty row groups before publishing file-level pruning bounds or null counts.
     for (int col_idx = 0; col_idx < meta_data->num_columns(); col_idx++) {
-        auto field_id = meta_data->schema()->Column(col_idx)->schema_node()->field_id();
+        const auto* descriptor = meta_data->schema()->Column(col_idx);
+        const int32_t field_id = descriptor->schema_node()->field_id();
+        if (field_id < 0) {
+            continue;
+        }
+        bool bounds_complete = true;
+        bool null_count_complete = true;
+        int64_t null_count = 0;
+        std::shared_ptr<::parquet::Statistics> bounds;
 
         for (int rg_idx = 0; rg_idx < meta_data->num_row_groups(); rg_idx++) {
-            auto column_chunk_meta = meta_data->RowGroup(rg_idx)->ColumnChunk(col_idx);
+            auto row_group = meta_data->RowGroup(rg_idx);
+            auto column_chunk_meta = row_group->ColumnChunk(col_idx);
             column_sizes[field_id] += column_chunk_meta->total_compressed_size();
-
-            if (column_chunk_meta->is_stats_set()) {
-                auto column_stat = column_chunk_meta->statistics();
-                if (!column_stats.count(field_id)) {
-                    column_stats[field_id] = column_stat;
-                } else {
-                    merge_stats(column_stats[field_id], column_stat);
+            value_counts[field_id] += column_chunk_meta->num_values();
+            if (row_group->num_rows() == 0) {
+                continue;
+            }
+            if (!column_chunk_meta->is_stats_set()) {
+                bounds_complete = false;
+                null_count_complete = false;
+                continue;
+            }
+            auto stats = column_chunk_meta->statistics();
+            const bool has_null_count = stats && stats->HasNullCount() && stats->null_count() >= 0 &&
+                                        stats->null_count() <= column_chunk_meta->num_values();
+            if (has_null_count) {
+                null_count += stats->null_count();
+            } else {
+                null_count_complete = false;
+            }
+            // Only a flat (non-repeated) leaf with complete null counts can prove an all-null row group.
+            const bool all_null = descriptor->max_repetition_level() == 0 && has_null_count &&
+                                  stats->null_count() == row_group->num_rows() &&
+                                  column_chunk_meta->num_values() == row_group->num_rows();
+            if (!stats || !stats->HasMinMax()) {
+                if (!all_null) {
+                    bounds_complete = false;
                 }
+            } else if (!bounds) {
+                bounds = stats;
+            } else {
+                merge_stats(bounds, stats);
             }
         }
-    }
-
-    for (auto& [field_id, column_stat] : column_stats) {
-        value_counts[field_id] = column_stat->num_values();
-        if (column_stat->HasNullCount()) {
-            has_null_count = true;
-            null_value_counts[field_id] = column_stat->null_count();
-            value_counts[field_id] += column_stat->null_count();
+        if (null_count_complete) {
+            null_value_counts[field_id] = null_count;
         }
-        if (column_stat->HasMinMax()) {
-            has_min_max = true;
-            lower_bounds[field_id] = column_stat->EncodeMin();
-            upper_bounds[field_id] = column_stat->EncodeMax();
+        if (bounds_complete && bounds && bounds->HasMinMax()) {
+            lower_bounds[field_id] = bounds->EncodeMin();
+            upper_bounds[field_id] = bounds->EncodeMax();
         }
     }
 
     file_statistics.column_sizes = std::move(column_sizes);
     file_statistics.value_counts = std::move(value_counts);
-    if (has_null_count) {
+    if (!null_value_counts.empty()) {
         file_statistics.null_value_counts = std::move(null_value_counts);
     }
-    if (has_min_max) {
+    if (!lower_bounds.empty()) {
         file_statistics.lower_bounds = std::move(lower_bounds);
         file_statistics.upper_bounds = std::move(upper_bounds);
     }

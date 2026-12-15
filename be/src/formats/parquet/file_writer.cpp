@@ -112,19 +112,38 @@ namespace {
 
 // Keeps the writer's ArrowMemoryPool alive until all zero-copy slices backed by `inner`
 // have completed asynchronous I/O in AsyncFlushOutputStream, even if ParquetFileWriter
-// is destroyed immediately after close().
+// is destroyed immediately after close(). Also tracks pinned capacity so
+// ParquetFileWriter::get_allocated_bytes() does not double-count buffers already handed
+// off to AsyncFlushOutputStream::releasable_memory().
 class PoolPinningBuffer final : public arrow::Buffer {
 public:
-    PoolPinningBuffer(std::shared_ptr<arrow::Buffer> inner, std::shared_ptr<arrow::MemoryPool> pool)
-            : arrow::Buffer(inner->data(), inner->size()), _pool(std::move(pool)), _inner(std::move(inner)) {
+    PoolPinningBuffer(std::shared_ptr<arrow::Buffer> inner, std::shared_ptr<arrow::MemoryPool> pool,
+                      std::shared_ptr<std::atomic<int64_t>> pinned_bytes)
+            : arrow::Buffer(inner->data(), inner->size()),
+              _pool(std::move(pool)),
+              _inner(std::move(inner)),
+              _pinned_bytes(std::move(pinned_bytes)),
+              _tracked_bytes(std::max(_inner->size(), _inner->capacity())) {
         capacity_ = _inner->capacity();
+        if (_pinned_bytes != nullptr) {
+            _pinned_bytes->fetch_add(_tracked_bytes, std::memory_order_relaxed);
+        }
     }
 
-    ~PoolPinningBuffer() override { _inner.reset(); }
+    ~PoolPinningBuffer() override {
+        // Release _inner before decrementing _pinned_bytes so bytes_allocated() drops first
+        // and (bytes_allocated() - pinned_io_bytes()) never transiently spikes upward.
+        _inner.reset();
+        if (_pinned_bytes != nullptr) {
+            _pinned_bytes->fetch_sub(_tracked_bytes, std::memory_order_relaxed);
+        }
+    }
 
 private:
     std::shared_ptr<arrow::MemoryPool> _pool;
     std::shared_ptr<arrow::Buffer> _inner;
+    std::shared_ptr<std::atomic<int64_t>> _pinned_bytes;
+    int64_t _tracked_bytes{0};
 };
 
 } // namespace
@@ -145,8 +164,10 @@ arrow::Status AsyncParquetOutputStream::Write(const std::shared_ptr<arrow::Buffe
     if (data->size() < formats::AsyncFlushOutputStream::BUFFER_MAX_SIZE) {
         return Write(data->data(), data->size());
     }
-    std::shared_ptr<arrow::Buffer> pinned =
-            (_memory_pool != nullptr) ? std::make_shared<PoolPinningBuffer>(data, _memory_pool) : data;
+    std::shared_ptr<arrow::Buffer> pinned = data;
+    if (_memory_pool != nullptr) {
+        pinned = std::make_shared<PoolPinningBuffer>(data, _memory_pool, _pinned_io_bytes);
+    }
     auto status = _stream->write(pinned);
     if (!status.ok()) {
         LOG(WARNING) << "Failed to write data to output stream, err msg: " << status.message();

@@ -178,6 +178,7 @@ Status SpillPartitionChunkWriter::init() {
 }
 
 Status SpillPartitionChunkWriter::write(const ChunkPtr& chunk) {
+    RETURN_IF_ERROR(status());
     RETURN_IF_ERROR(create_file_writer_if_needed());
     if (!_spill_mode) {
         return _write_chunk(chunk.get());
@@ -202,7 +203,8 @@ Status SpillPartitionChunkWriter::write(const ChunkPtr& chunk) {
 }
 
 Status SpillPartitionChunkWriter::flush() {
-    RETURN_IF(!_file_writer, Status::OK());
+    RETURN_IF_ERROR(status());
+    RETURN_IF(!_file_writer && _chunks.empty(), Status::OK());
     // Change to spill mode if memory is insufficent.
     if (!_spill_mode) {
         // Spilling needs the merge chunk: without it, keep committing files to release memory.
@@ -220,28 +222,52 @@ Status SpillPartitionChunkWriter::wait_flush() {
     return Status::OK();
 }
 
+bool SpillPartitionChunkWriter::has_spilled_data() const {
+    return _has_spill_submitted || (_load_chunk_spiller != nullptr && !_load_chunk_spiller->empty());
+}
+
+Status SpillPartitionChunkWriter::abort(const Status& cause) {
+    record_error(cause);
+    _chunks.clear();
+    _chunk_bytes_usage = 0;
+    _result_chunk.reset();
+    return PartitionChunkWriter::abort(cause);
+}
+
 Status SpillPartitionChunkWriter::finish() {
+    if (Status st = status(); !st.ok()) {
+        return abort(st);
+    }
     // If no chunks have been spilled, flush data to remote file directly.
-    if (_load_chunk_spiller->empty()) {
+    if (!has_spilled_data()) {
         VLOG(2) << "flush to remote directly when finish, query_id: " << print_id(_state->query_id())
                 << ", writer_id: " << print_id(_writer_id);
-        RETURN_IF_ERROR(_flush_to_file());
+        Status st = _flush_to_file();
+        if (!st.ok()) {
+            return abort(st);
+        }
         return commit_file();
     }
 
     auto cb = [this](const Status& st) {
         LOG_IF(ERROR, !st.ok()) << "fail to merge spill blocks, query_id: " << print_id(_state->query_id())
-                                << ", writer_id: " << print_id(_writer_id);
-        // Currently, should always call commit_file; otherwise the output stream can't be closed.
-        auto commit_st = commit_file();
-        _handle_err(st);
-        if (st.ok()) {
+                                << ", writer_id: " << print_id(_writer_id) << ", status: " << st.message();
+        if (!st.ok()) {
+            // Abort closes the output stream so AsyncFlushStreamPoller completes while
+            // suppressing any partial file commit and preserving rollback cleanup.
+            (void)abort(st);
+        } else {
+            auto commit_st = commit_file();
             _handle_err(commit_st);
         }
     };
     auto merge_task = std::make_shared<MergeBlockTask>([this] { return merge_blocks(); },
                                                        _state->instance_mem_tracker(), std::move(cb));
-    return _block_merge_token->submit(merge_task);
+    Status submit_st = _block_merge_token->submit(merge_task);
+    if (!submit_st.ok()) {
+        return abort(submit_st);
+    }
+    return Status::OK();
 }
 
 const int64_t SpillPartitionChunkWriter::kWaitMilliseconds = 10;
@@ -264,8 +290,10 @@ bool SpillPartitionChunkWriter::is_finished() {
 
 Status SpillPartitionChunkWriter::merge_blocks() {
     SCOPED_TIMER(_sink_profile ? _sink_profile->merge_blocks_timer : nullptr);
+    RETURN_IF_ERROR(status());
     // Merging without the spill tasks a shutdown dropped would lose their chunks.
     RETURN_IF_ERROR(_chunk_spill_token->wait());
+    RETURN_IF_ERROR(status());
     auto write_func = [this](Chunk* chunk) { return _flush_chunk(chunk, false); };
     auto flush_func = [this]() {
         // Commit file after each merge function to ensure the data written to one file is ordered,
@@ -301,6 +329,7 @@ Status SpillPartitionChunkWriter::_sort() {
 }
 
 Status SpillPartitionChunkWriter::_spill() {
+    RETURN_IF_ERROR(status());
     RETURN_IF(_chunks.empty(), Status::OK());
 
     RETURN_IF_ERROR(_merge_chunks());
@@ -320,20 +349,22 @@ Status SpillPartitionChunkWriter::_spill() {
             COUNTER_UPDATE(spill_timer, MonotonicNanos() - spill_start_ns);
         }
         if (!res.ok()) {
-            LOG(ERROR) << "fail to spill connector partition chunk sink, write it to remote file directly. msg: "
-                       << res.status().message();
-            Status st = _flush_chunk(chunk.get(), true);
-            _handle_err(st);
+            LOG(ERROR) << "fail to spill connector partition chunk sink, query_id: " << print_id(_state->query_id())
+                       << ", writer_id: " << print_id(_writer_id) << ", msg: " << res.status().message();
+            // Do not fall back to writing directly from the spill worker thread: doing so races with
+            // the writer/merge lifecycle and can silently produce unsorted or partial output.
+            _handle_err(res.status());
         } else {
-            VLOG(3) << "spill chunk data, filename: " << out_stream()->filename() << ", size: " << chunk->bytes_usage()
-                    << ", rows: " << chunk->num_rows() << ", partition: " << _partition
-                    << ", writer_id: " << _writer_id;
+            VLOG(3) << "spill chunk data, filename: " << (out_stream() ? out_stream()->filename() : _partition)
+                    << ", size: " << chunk->bytes_usage() << ", rows: " << chunk->num_rows()
+                    << ", partition: " << _partition << ", writer_id: " << _writer_id;
         }
         _spilling_bytes_usage.fetch_sub(chunk->bytes_usage(), std::memory_order_relaxed);
     };
     auto spill_task = std::make_shared<ChunkSpillTask>(_load_chunk_spiller.get(), _result_chunk,
                                                        _state->instance_mem_tracker(), std::move(callback));
     RETURN_IF_ERROR(_chunk_spill_token->submit(spill_task));
+    _has_spill_submitted = true;
     _spilling_bytes_usage.fetch_add(_result_chunk->bytes_usage(), std::memory_order_relaxed);
     if (_sink_profile) {
         COUNTER_SET(_sink_profile->spilling_bytes_usage_peak, _spilling_bytes_usage.load(std::memory_order_relaxed));
@@ -345,6 +376,7 @@ Status SpillPartitionChunkWriter::_spill() {
 }
 
 Status SpillPartitionChunkWriter::_flush_to_file() {
+    RETURN_IF_ERROR(status());
     RETURN_IF(_chunks.empty(), Status::OK());
 
     if (!_sort_ordering) {
@@ -365,9 +397,13 @@ Status SpillPartitionChunkWriter::_flush_to_file() {
 
 Status SpillPartitionChunkWriter::_flush_chunk(Chunk* chunk, bool split) {
     if (chunk->get_slot_id_to_index_map().empty()) {
-        auto& slot_map = _base_chunk->get_slot_id_to_index_map();
-        for (auto& it : slot_map) {
-            chunk->set_slot_id_to_index(it.first, _col_index_map[it.second]);
+        const auto& slot_map = _base_chunk->get_slot_id_to_index_map();
+        for (const auto& [slot_id, input_index] : slot_map) {
+            // Routing or auxiliary columns may not be materialized in the output chunk.
+            auto it = _col_index_map.find(input_index);
+            if (it != _col_index_map.end()) {
+                chunk->set_slot_id_to_index(slot_id, it->second);
+            }
         }
     }
 
@@ -376,7 +412,12 @@ Status SpillPartitionChunkWriter::_flush_chunk(Chunk* chunk, bool split) {
     }
     size_t chunk_size = config::vector_chunk_size;
     for (size_t offset = 0; offset < chunk->num_rows(); offset += chunk_size) {
-        auto sub_chunk = chunk->clone_empty(chunk_size);
+        // Multiple slot IDs can alias the same physical column; clone_empty() drops slot mappings
+        // when slot_map.size() != num_columns(), so copy the schema and slot map explicitly.
+        auto sub_chunk = chunk->clone_empty_with_schema(chunk_size);
+        for (const auto& [slot_id, index] : chunk->get_slot_id_to_index_map()) {
+            sub_chunk->set_slot_id_to_index(slot_id, index);
+        }
         size_t num_rows = std::min(chunk_size, chunk->num_rows() - offset);
         sub_chunk->append(*chunk, offset, num_rows);
         RETURN_IF_ERROR(_write_chunk(sub_chunk.get()));
@@ -385,7 +426,8 @@ Status SpillPartitionChunkWriter::_flush_chunk(Chunk* chunk, bool split) {
 }
 
 Status SpillPartitionChunkWriter::_write_chunk(Chunk* chunk) {
-    if (!_sort_ordering && _file_writer->get_written_bytes() >= _max_file_size) {
+    RETURN_IF_ERROR(status());
+    if (!_sort_ordering && _file_writer && _file_writer->get_written_bytes() >= _max_file_size) {
         RETURN_IF_ERROR(commit_file());
     }
     RETURN_IF_ERROR(create_file_writer_if_needed());
@@ -442,9 +484,7 @@ bool SpillPartitionChunkWriter::_mem_insufficent() {
 }
 
 void SpillPartitionChunkWriter::_handle_err(const Status& st) {
-    if (!st.ok()) {
-        _error_handler(st);
-    }
+    record_error(st);
 }
 
 SchemaPtr SpillPartitionChunkWriter::_make_schema() {

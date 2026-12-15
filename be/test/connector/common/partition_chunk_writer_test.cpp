@@ -34,6 +34,9 @@
 #include "compute_env/load_spill/load_spill_block_merge_executor.h"
 #include "compute_env/spill/dir_manager.h"
 #include "connector/common/connector_sink_executor.h"
+#include "connector/common/partitioned_connector_chunk_sink.h"
+#include "connector_primitive/sink_memory_manager.h"
+#include "formats/column_evaluator.h"
 #include "formats/file_writer.h"
 #include "formats/io/async_flush_stream_poller.h"
 #include "formats/parquet/parquet_test_util/util.h"
@@ -41,6 +44,7 @@
 #include "fs/fs.h"
 #include "fs/fs_factory.h"
 #include "runtime/chunk_helper.h"
+#include "runtime/mem_tracker.h"
 #include "runtime/runtime_state.h"
 #include "runtime/service_contexts.h"
 
@@ -164,9 +168,18 @@ class MockWriter : public formats::FileWriter {
 public:
     MockWriter() {}
     MOCK_METHOD(Status, init, (), (override));
-    MOCK_METHOD(int64_t, get_allocated_bytes, (), (override));
 
-    int64_t get_written_bytes() override { return WriterHelper::instance()->written_bytes(); }
+    int64_t get_allocated_bytes() override {
+        return _allocated_bytes >= 0 ? _allocated_bytes : WriterHelper::instance()->written_bytes();
+    }
+
+    void set_allocated_bytes(int64_t allocated_bytes) { _allocated_bytes = allocated_bytes; }
+
+    int64_t get_written_bytes() override {
+        return _written_bytes >= 0 ? _written_bytes : WriterHelper::instance()->written_bytes();
+    }
+
+    void set_written_bytes(int64_t written_bytes) { _written_bytes = written_bytes; }
 
     Status write(Chunk* chunk) override { return WriterHelper::instance()->write(chunk); }
 
@@ -190,6 +203,8 @@ public:
 
 private:
     int64_t _flush_batch_size = 128L * 1024 * 1024; // 128MB
+    int64_t _allocated_bytes = -1;
+    int64_t _written_bytes = -1;
 };
 
 class MockFile : public WritableFile {
@@ -1513,6 +1528,296 @@ TEST_F(PartitionChunkWriterTest, variant_column_is_not_sorted_or_spilled) {
         EXPECT_EQ(3, writer_helper->result_rows());
         EXPECT_EQ(writer_helper->result_chunks().size(), 3);
     }
+}
+
+TEST_F(PartitionChunkWriterTest, buffer_writer_flushable_bytes_uses_allocated_not_written) {
+    std::string fs_base_path = "base_path";
+    std::filesystem::create_directories(fs_base_path + "/c1");
+    DeferOp cleanup([&]() { std::filesystem::remove_all(fs_base_path); });
+
+    MockWriter* raw_writer = nullptr;
+    auto mock_writer_factory = std::make_shared<MockFileWriterFactory>();
+    EXPECT_CALL(*mock_writer_factory, create(_)).WillOnce([&](const std::string&) {
+        auto writer = std::make_unique<MockWriter>();
+        writer->set_written_bytes(500LL * 1024 * 1024);
+        writer->set_allocated_bytes(4096);
+        raw_writer = writer.get();
+        WriterAndStream ws;
+        ws.writer = std::move(writer);
+        ws.stream = std::make_unique<Stream>(std::make_unique<MockFile>(), nullptr, nullptr);
+        return ws;
+    });
+    auto location_provider = std::make_shared<LocationProvider>(fs_base_path, "ffffff", 0, 0, "parquet");
+    auto ctx = std::make_shared<BufferPartitionChunkWriterContext>(
+            BufferPartitionChunkWriterContext{{mock_writer_factory, location_provider, 1024LL * 1024 * 1024, false}});
+    BufferPartitionChunkWriter writer("c1", {}, ctx);
+    MockPoller poller;
+    writer.set_io_poller(&poller);
+    writer.set_commit_callback([](const CommitResult&) {});
+    ASSERT_OK(writer.init());
+
+    EXPECT_EQ(500LL * 1024 * 1024, writer.get_written_bytes());
+    EXPECT_EQ(4096, writer.get_flushable_bytes());
+    raw_writer->set_allocated_bytes(0);
+    EXPECT_EQ(0, writer.get_flushable_bytes());
+    ASSERT_OK(writer.finish());
+}
+
+TEST_F(PartitionChunkWriterTest, spill_writer_abort_suppresses_commit_and_preserves_sticky_error) {
+    std::string fs_base_path = "base_path";
+    std::filesystem::create_directories(fs_base_path + "/c1");
+    DeferOp cleanup([&]() { std::filesystem::remove_all(fs_base_path); });
+
+    auto writer_helper = WriterHelper::instance();
+    writer_helper->reset();
+
+    parquet::Utils::SlotDesc slot_descs[] = {{"c1", TYPE_VARCHAR_DESC}, {""}};
+    TupleDescriptor* tuple_desc = parquet::Utils::create_tuple_descriptor(_runtime_state.get(), &_pool, slot_descs);
+
+    auto mock_writer_factory = std::make_shared<MockFileWriterFactory>();
+    EXPECT_CALL(*mock_writer_factory, create(_)).WillRepeatedly([](const std::string&) {
+        WriterAndStream ws;
+        ws.writer = std::make_unique<MockWriter>();
+        ws.stream = std::make_unique<Stream>(std::make_unique<MockFile>(), nullptr, nullptr);
+        return ws;
+    });
+    auto location_provider = std::make_shared<LocationProvider>(fs_base_path, "ffffff", 0, 0, "parquet");
+    auto sort_ordering = std::make_shared<SortOrdering>();
+    sort_ordering->sort_key_idxes = {0};
+    sort_ordering->sort_descs.descs.emplace_back(true, false);
+
+    auto ctx = std::make_shared<SpillPartitionChunkWriterContext>(
+            SpillPartitionChunkWriterContext{{mock_writer_factory, location_provider, 1024LL * 1024, false},
+                                             nullptr,
+                                             _runtime_state.get(),
+                                             _spill_executor.get(),
+                                             tuple_desc,
+                                             nullptr,
+                                             sort_ordering});
+    SpillPartitionChunkWriter writer("c1", {}, ctx);
+    MockPoller poller;
+    int commit_ok_count = 0;
+    int commit_err_count = 0;
+    Status reported_status;
+    writer.set_io_poller(&poller);
+    writer.set_commit_callback([&](const CommitResult& r) {
+        if (r.file_result.io_status.ok()) {
+            ++commit_ok_count;
+        } else {
+            ++commit_err_count;
+        }
+    });
+    writer.set_error_handler([&](const Status& st) {
+        if (reported_status.ok()) {
+            reported_status = st;
+        }
+    });
+    ASSERT_OK(writer.init());
+
+    ChunkPtr chunk = RuntimeChunkHelper::new_chunk(*tuple_desc, 1);
+    chunk->get_column_raw_ptr_by_index(0)->append_datum(Slice("row1"));
+    ASSERT_OK(writer.write(chunk));
+
+    Status abort_st = writer.abort(Status::IOError("simulated spill failure"));
+    EXPECT_TRUE(abort_st.is_io_error());
+    EXPECT_TRUE(reported_status.is_io_error());
+    EXPECT_EQ(0, commit_ok_count);
+    EXPECT_EQ(1, commit_err_count);
+    EXPECT_TRUE(writer.write(chunk).is_io_error());
+    EXPECT_TRUE(writer.finish().is_io_error());
+    EXPECT_EQ(0, commit_ok_count);
+}
+
+TEST_F(PartitionChunkWriterTest, spill_writer_preserves_aliased_slots_and_skips_unmapped_columns) {
+    std::string fs_base_path = "base_path";
+    std::filesystem::create_directories(fs_base_path + "/c1");
+    DeferOp cleanup([&]() { std::filesystem::remove_all(fs_base_path); });
+
+    auto writer_helper = WriterHelper::instance();
+    writer_helper->reset();
+
+    parquet::Utils::SlotDesc slot_descs[] = {{"c1", TYPE_INT_DESC}, {"c2", TYPE_VARCHAR_DESC}, {""}};
+    TupleDescriptor* tuple_desc = parquet::Utils::create_tuple_descriptor(_runtime_state.get(), &_pool, slot_descs);
+
+    std::vector<SlotId> observed_slot_ids;
+    std::vector<int32_t> observed_c1_values;
+    class InspectingWriter final : public formats::FileWriter {
+    public:
+        InspectingWriter(std::vector<SlotId>* slot_ids, std::vector<int32_t>* vals)
+                : _slot_ids(slot_ids), _vals(vals) {}
+        Status init() override { return Status::OK(); }
+        int64_t get_written_bytes() override { return _rows * 16; }
+        int64_t get_allocated_bytes() override { return _rows * 16; }
+        int64_t get_flush_batch_size() override { return 128L * 1024 * 1024; }
+        Status write(Chunk* chunk) override {
+            if (_slot_ids->empty()) {
+                for (const auto& [slot_id, _] : chunk->get_slot_id_to_index_map()) {
+                    _slot_ids->push_back(slot_id);
+                }
+                std::sort(_slot_ids->begin(), _slot_ids->end());
+            }
+            // Verify aliased slot_id 100 maps to c1 (same as slot 0) and routing slot 999 was NOT mapped.
+            EXPECT_TRUE(chunk->is_slot_exist(100));
+            EXPECT_FALSE(chunk->is_slot_exist(999));
+            const auto& col = chunk->get_column_by_slot_id(100);
+            for (size_t i = 0; i < col->size(); ++i) {
+                _vals->push_back(col->get(i).get_int32());
+            }
+            _rows += chunk->num_rows();
+            return Status::OK();
+        }
+        FileCommitResult close() override {
+            return FileCommitResult{.io_status = Status::OK(),
+                                    .format = formats::PARQUET,
+                                    .file_statistics = {.record_count = _rows},
+                                    .location = "path/to/data.parquet"};
+        }
+
+    private:
+        std::vector<SlotId>* _slot_ids;
+        std::vector<int32_t>* _vals;
+        int64_t _rows = 0;
+    };
+
+    auto mock_writer_factory = std::make_shared<MockFileWriterFactory>();
+    EXPECT_CALL(*mock_writer_factory, create(_)).WillRepeatedly([&](const std::string&) {
+        WriterAndStream ws;
+        ws.writer = std::make_unique<InspectingWriter>(&observed_slot_ids, &observed_c1_values);
+        ws.stream = std::make_unique<Stream>(std::make_unique<MockFile>(), nullptr, nullptr);
+        return ws;
+    });
+
+    auto evaluators = std::make_shared<std::vector<std::unique_ptr<ColumnEvaluator>>>();
+    evaluators->push_back(std::make_unique<ColumnSlotIdEvaluator>(0, TYPE_INT_DESC));
+    evaluators->push_back(std::make_unique<ColumnSlotIdEvaluator>(1, TYPE_VARCHAR_DESC));
+    ASSERT_OK(ColumnEvaluator::init(*evaluators));
+
+    auto sort_ordering = std::make_shared<SortOrdering>();
+    sort_ordering->sort_key_idxes = {0};
+    sort_ordering->sort_descs.descs.emplace_back(true, false);
+
+    auto location_provider = std::make_shared<LocationProvider>(fs_base_path, "ffffff", 0, 0, "parquet");
+    auto ctx = std::make_shared<SpillPartitionChunkWriterContext>(
+            SpillPartitionChunkWriterContext{{mock_writer_factory, location_provider, 1024LL * 1024, false},
+                                             nullptr,
+                                             _runtime_state.get(),
+                                             _spill_executor.get(),
+                                             tuple_desc,
+                                             evaluators,
+                                             sort_ordering});
+    SpillPartitionChunkWriter writer("c1", {}, ctx);
+    MockPoller poller;
+    writer.set_io_poller(&poller);
+    writer.set_commit_callback([](const CommitResult&) {});
+    writer.set_error_handler([](const Status&) {});
+    ASSERT_OK(writer.init());
+
+    // Build chunk with c1 (slot 0 + aliased slot 100), c2 (slot 1), and unprojected routing col (slot 999).
+    auto chunk = std::make_shared<Chunk>();
+    auto c1_col = Int32Column::create();
+    c1_col->append(30);
+    c1_col->append(10);
+    c1_col->append(20);
+    auto c2_col = BinaryColumn::create();
+    c2_col->append(Slice("c"));
+    c2_col->append(Slice("a"));
+    c2_col->append(Slice("b"));
+    auto route_col = Int32Column::create();
+    route_col->append(1);
+    route_col->append(1);
+    route_col->append(1);
+    chunk->append_column(NullableColumn::create(std::move(c1_col), NullColumn::create(3, 0)), 0);
+    chunk->append_column(NullableColumn::create(std::move(c2_col), NullColumn::create(3, 0)), 1);
+    chunk->append_column(NullableColumn::create(std::move(route_col), NullColumn::create(3, 0)), 999);
+    chunk->set_slot_id_to_index(100, 0); // alias slot 100 -> col 0
+
+    ASSERT_OK(writer.write(chunk));
+    EXPECT_FALSE(writer.has_spilled_data());
+    ASSERT_OK(writer.finish());
+    EXPECT_TRUE(writer.is_finished());
+    EXPECT_EQ((std::vector<int32_t>{10, 20, 30}), observed_c1_values);
+    EXPECT_EQ((std::vector<SlotId>{0, 1, 100}), observed_slot_ids);
+}
+
+TEST_F(PartitionChunkWriterTest, sorted_sink_finish_without_prior_spill_flushes_directly_in_memory) {
+    std::string fs_base_path = "base_path";
+    std::filesystem::create_directories(fs_base_path + "/default");
+    DeferOp cleanup([&]() { std::filesystem::remove_all(fs_base_path); });
+
+    auto writer_helper = WriterHelper::instance();
+    writer_helper->reset();
+
+    parquet::Utils::SlotDesc slot_descs[] = {{"c1", TYPE_INT_DESC}, {""}};
+    TupleDescriptor* tuple_desc = parquet::Utils::create_tuple_descriptor(_runtime_state.get(), &_pool, slot_descs);
+
+    auto mock_writer_factory = std::make_shared<MockFileWriterFactory>();
+    EXPECT_CALL(*mock_writer_factory, create(_)).WillRepeatedly([](const std::string&) {
+        WriterAndStream ws;
+        ws.writer = std::make_unique<MockWriter>();
+        ws.stream = std::make_unique<Stream>(std::make_unique<MockFile>(), nullptr, nullptr);
+        return ws;
+    });
+    auto location_provider = std::make_shared<LocationProvider>(fs_base_path, "ffffff", 0, 0, "parquet");
+    auto sort_ordering = std::make_shared<SortOrdering>();
+    sort_ordering->sort_key_idxes = {0};
+    sort_ordering->sort_descs.descs.emplace_back(true, false);
+
+    auto ctx = std::make_shared<SpillPartitionChunkWriterContext>(
+            SpillPartitionChunkWriterContext{{mock_writer_factory, location_provider, 1024LL * 1024, true},
+                                             nullptr,
+                                             _runtime_state.get(),
+                                             _spill_executor.get(),
+                                             tuple_desc,
+                                             nullptr,
+                                             sort_ordering});
+    auto factory = std::make_unique<SpillPartitionChunkWriterFactory>(ctx);
+
+    class TestSortedSink final : public PartitionedConnectorChunkSink {
+    public:
+        TestSortedSink(std::unique_ptr<PartitionChunkWriterFactory> f, RuntimeState* state)
+                : PartitionedConnectorChunkSink({}, {}, std::move(f), state, true) {}
+        void callback_on_commit(const CommitResult& result) override {
+            if (result.file_result.io_status.ok()) {
+                ++committed_files;
+            }
+        }
+        bool any_writer_spilled() const {
+            for (const auto& w : _writers) {
+                if (w->has_spilled_data()) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        int committed_files = 0;
+    };
+
+    TestSortedSink sink(std::move(factory), _runtime_state.get());
+    MockPoller poller;
+    auto pool_tracker = std::make_unique<MemTracker>(MemTrackerType::QUERY_POOL, -1, "test_pool");
+    auto query_tracker = std::make_unique<MemTracker>(MemTrackerType::QUERY, -1, "test_query");
+    SinkMemoryManager sink_mem_mgr(pool_tracker.get(), query_tracker.get());
+    ASSERT_OK(sink.init(&poller, nullptr, &sink_mem_mgr));
+
+    ChunkPtr chunk = RuntimeChunkHelper::new_chunk(*tuple_desc, 3);
+    auto* col = chunk->get_column_raw_ptr_by_index(0);
+    col->append_datum(Datum(30));
+    col->append_datum(Datum(10));
+    col->append_datum(Datum(20));
+    ASSERT_OK(sink.add(chunk));
+
+    // finish() must sort and flush directly in memory without spilling to disk.
+    ASSERT_OK(sink.finish());
+    EXPECT_FALSE(sink.any_writer_spilled());
+    EXPECT_TRUE(sink.is_finished());
+    EXPECT_OK(sink.status());
+    EXPECT_EQ(1, sink.committed_files);
+    ASSERT_EQ(1, writer_helper->result_chunks().size());
+    auto out_col = writer_helper->result_chunks()[0]->get_column_by_index(0);
+    ASSERT_EQ(3, out_col->size());
+    EXPECT_EQ(10, out_col->get(0).get_int32());
+    EXPECT_EQ(20, out_col->get(1).get_int32());
+    EXPECT_EQ(30, out_col->get(2).get_int32());
 }
 
 } // namespace

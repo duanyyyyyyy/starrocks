@@ -186,17 +186,57 @@ Status IcebergDeleteSink::add(const ChunkPtr& chunk) {
 //
 // Returns Status::OK() on success, or an error if finishing fails.
 Status IcebergDeleteSink::finish() {
-    // Flush all file-level writers
+    Status finish_st;
+    // Flush tail chunks only for writers that already spilled runs to disk.
     for (auto& [key, writer] : _file_writers) {
-        RETURN_IF_ERROR(writer->flush());
+        if (writer->has_spilled_data()) {
+            finish_st.update(writer->flush());
+        }
     }
-    // Wait for all flushes to complete
-    for (auto& [key, writer] : _file_writers) {
-        RETURN_IF_ERROR(writer->wait_flush());
+    // Finalize writers with no spilled runs directly in memory before starting merge tasks.
+    if (finish_st.ok() && status().ok()) {
+        for (auto& [key, writer] : _file_writers) {
+            if (!writer->has_spilled_data()) {
+                finish_st.update(writer->finish());
+                if (!finish_st.ok()) {
+                    break;
+                }
+            }
+        }
     }
-    // Finish all writers
+    // Wait for any in-flight tail spills on spilled writers.
     for (auto& [key, writer] : _file_writers) {
-        RETURN_IF_ERROR(writer->finish());
+        if (writer->has_spilled_data()) {
+            finish_st.update(writer->wait_flush());
+        }
+    }
+    finish_st.update(status());
+    if (!finish_st.ok()) {
+        for (auto& [key, writer] : _file_writers) {
+            (void)writer->abort(finish_st);
+        }
+        return finish_st;
+    }
+    // Start merge tasks for spilled writers.
+    std::vector<PartitionChunkWriter*> submitted_merge_writers;
+    for (auto& [key, writer] : _file_writers) {
+        if (!writer->has_spilled_data()) {
+            continue;
+        }
+        if (finish_st.ok()) {
+            finish_st.update(writer->finish());
+            if (finish_st.ok()) {
+                submitted_merge_writers.push_back(writer.get());
+            }
+        } else {
+            (void)writer->abort(finish_st);
+        }
+    }
+    if (!finish_st.ok()) {
+        for (auto* writer : submitted_merge_writers) {
+            writer->record_error(finish_st);
+        }
+        return finish_st;
     }
     return Status::OK();
 }
