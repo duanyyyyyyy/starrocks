@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <list>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -94,6 +95,14 @@ public:
 
     virtual Status finish() = 0;
 
+    virtual Status abort(const Status& cause);
+
+    Status status() const;
+
+    void record_error(const Status& st);
+
+    virtual bool has_spilled_data() const { return false; }
+
     virtual bool is_finished() = 0;
 
     virtual int64_t get_written_bytes() = 0;
@@ -139,6 +148,8 @@ protected:
     std::string _commit_extra_data;
     ErrorHandleFunc _error_handler = nullptr;
     ConnectorSinkProfile* _sink_profile = nullptr;
+    mutable std::mutex _status_mutex;
+    Status _status;
 };
 
 class BufferPartitionChunkWriter final : public PartitionChunkWriter {
@@ -161,7 +172,7 @@ public:
 
     int64_t get_written_bytes() override { return _file_writer ? _file_writer->get_written_bytes() : 0; }
 
-    int64_t get_flushable_bytes() override { return _file_writer ? _file_writer->get_written_bytes() : 0; }
+    int64_t get_flushable_bytes() override { return _file_writer ? _file_writer->get_allocated_bytes() : 0; }
 };
 
 class SpillPartitionChunkWriter final : public PartitionChunkWriter {
@@ -181,6 +192,10 @@ public:
 
     Status finish() override;
 
+    Status abort(const Status& cause) override;
+
+    bool has_spilled_data() const override;
+
     bool is_finished() override;
 
     int64_t get_written_bytes() override {
@@ -192,10 +207,11 @@ public:
     }
 
     int64_t get_flushable_bytes() override {
+        const int64_t writer_bytes = _file_writer ? _file_writer->get_allocated_bytes() : 0;
         if (!_spill_mode) {
-            return _file_writer ? _file_writer->get_written_bytes() : 0;
+            return writer_bytes;
         }
-        return _chunk_bytes_usage;
+        return _chunk_bytes_usage + writer_bytes;
     }
 
     Status merge_blocks();
@@ -239,8 +255,9 @@ private:
     ChunkPtr _result_chunk;
     ChunkPtr _base_chunk;
     SchemaPtr _schema;
-    std::unordered_map<int, int> _col_index_map; // result chunk index -> chunk index
+    std::unordered_map<int, int> _col_index_map; // input chunk column index -> materialized chunk column index
     bool _spill_mode = false;
+    bool _has_spill_submitted = false;
     const SlotDescriptor* _unmergeable_slot = nullptr;
 
     static const int64_t kWaitMilliseconds;

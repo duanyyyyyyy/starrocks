@@ -2339,6 +2339,7 @@ TEST_F(ParquetFileWriterTest, TestAsyncParquetOutputStreamZeroCopyAndPoolLifetim
     // Drop caller's direct PoolBuffer handle (Write takes const shared_ptr&) so PoolPinningBuffer is sole owner.
     large_buf.reset();
     EXPECT_GE(pool->bytes_allocated(), kLargeBufSize);
+    EXPECT_GE(parquet_out->pinned_io_bytes(), kLargeBufSize);
 
     std::string footer(1024, 'F');
     ASSERT_TRUE(parquet_out->Write(footer.data(), static_cast<int64_t>(footer.size())).ok());
@@ -2370,6 +2371,148 @@ TEST_F(ParquetFileWriterTest, TestAsyncParquetOutputStreamZeroCopyAndPoolLifetim
     }
     ASSERT_EQ(payload[kLargeBufSize - 1], static_cast<uint8_t>(((kLargeBufSize - 1) * 131 + 17) & 0xFF));
     EXPECT_EQ(written_bytes.substr(4 + kLargeBufSize), footer);
+}
+
+TEST_F(ParquetFileWriterTest, TestStatisticsOmitsIncompleteBoundsAndPreservesAllNullRowGroups) {
+    std::vector<TypeDescriptor> type_descs{TYPE_INT_DESC, TYPE_VARCHAR_DESC, TYPE_INT_DESC};
+    std::vector<std::string> column_names{"id", "payload", "opt_int"};
+    std::vector<FileColumnId> column_ids(3);
+    column_ids[0].field_id = 1;
+    column_ids[1].field_id = 2;
+    column_ids[2].field_id = 3;
+    _writer_options->column_ids = column_ids;
+    // Flush every write() into its own row group.
+    _writer_options->rowgroup_size = 1;
+
+    ASSIGN_OR_ASSERT_FAIL(auto writer, _create_writer(type_descs, {}, column_names));
+
+    // Row group 0: normal values with complete bounds for all 3 columns.
+    {
+        auto c = std::make_shared<Chunk>();
+        c->append_column(ColumnTestHelper::build_nullable_column<int32_t>({10}, {0}), 0);
+        c->append_column(ColumnTestHelper::build_nullable_column<Slice>({Slice("alpha")}, {0}), 1);
+        c->append_column(ColumnTestHelper::build_nullable_column<int32_t>({100}, {0}), 2);
+        ASSERT_OK(writer->write(c.get()));
+    }
+    // Row group 1: payload > Arrow's 4096-byte max_statistics_size (omits min/max in RG 1),
+    // and opt_int is all-NULL (must NOT invalidate file-level bounds for opt_int).
+    {
+        std::string large_value(5000, 'z');
+        auto c = std::make_shared<Chunk>();
+        c->append_column(ColumnTestHelper::build_nullable_column<int32_t>({20}, {0}), 0);
+        c->append_column(ColumnTestHelper::build_nullable_column<Slice>({Slice(large_value)}, {0}), 1);
+        c->append_column(ColumnTestHelper::build_nullable_column<int32_t>({0}, {1}), 2);
+        ASSERT_OK(writer->write(c.get()));
+    }
+    // Row group 2: normal values again.
+    {
+        auto c = std::make_shared<Chunk>();
+        c->append_column(ColumnTestHelper::build_nullable_column<int32_t>({30}, {0}), 0);
+        c->append_column(ColumnTestHelper::build_nullable_column<Slice>({Slice("beta")}, {0}), 1);
+        c->append_column(ColumnTestHelper::build_nullable_column<int32_t>({200}, {0}), 2);
+        ASSERT_OK(writer->write(c.get()));
+    }
+
+    auto commit = writer->close();
+    ASSERT_OK(commit.io_status);
+    EXPECT_EQ(0, writer->get_allocated_bytes());
+
+    const auto& stats = commit.file_statistics;
+    EXPECT_EQ(3, stats.record_count);
+    ASSERT_TRUE(stats.column_statistics_by_id.has_value());
+    const auto& by_id = *stats.column_statistics_by_id;
+
+    ASSERT_TRUE(by_id.at(1).value_count.has_value());
+    EXPECT_EQ(3, *by_id.at(1).value_count);
+    ASSERT_TRUE(by_id.at(2).value_count.has_value());
+    EXPECT_EQ(3, *by_id.at(2).value_count);
+    ASSERT_TRUE(by_id.at(3).value_count.has_value());
+    EXPECT_EQ(3, *by_id.at(3).value_count);
+
+    ASSERT_TRUE(by_id.at(1).null_count.has_value());
+    EXPECT_EQ(0, *by_id.at(1).null_count);
+    ASSERT_TRUE(by_id.at(2).null_count.has_value());
+    EXPECT_EQ(0, *by_id.at(2).null_count);
+    ASSERT_TRUE(by_id.at(3).null_count.has_value());
+    EXPECT_EQ(1, *by_id.at(3).null_count);
+
+    // Column 1 (id): complete across all 3 row groups -> [10, 30].
+    ASSERT_TRUE(by_id.at(1).min_value.has_value());
+    ASSERT_TRUE(by_id.at(1).max_value.has_value());
+    int32_t min_id = 0;
+    int32_t max_id = 0;
+    memcpy(&min_id, by_id.at(1).min_value->data(), sizeof(int32_t));
+    memcpy(&max_id, by_id.at(1).max_value->data(), sizeof(int32_t));
+    EXPECT_EQ(10, min_id);
+    EXPECT_EQ(30, max_id);
+
+    // Column 2 (payload): RG 1 lacked min/max -> file-level bounds MUST be omitted.
+    EXPECT_FALSE(by_id.at(2).min_value.has_value());
+    EXPECT_FALSE(by_id.at(2).max_value.has_value());
+
+    // Column 3 (opt_int): RG 1 was flat all-NULL -> file-level bounds remain valid [100, 200].
+    ASSERT_TRUE(by_id.at(3).min_value.has_value());
+    ASSERT_TRUE(by_id.at(3).max_value.has_value());
+    int32_t min_opt = 0;
+    int32_t max_opt = 0;
+    memcpy(&min_opt, by_id.at(3).min_value->data(), sizeof(int32_t));
+    memcpy(&max_opt, by_id.at(3).max_value->data(), sizeof(int32_t));
+    EXPECT_EQ(100, min_opt);
+    EXPECT_EQ(200, max_opt);
+}
+
+TEST_F(ParquetFileWriterTest, TestGetAllocatedBytesBoundedAcrossFlushedRowGroups) {
+    std::vector<TypeDescriptor> type_descs{TYPE_BIGINT_DESC, TYPE_VARCHAR_DESC};
+    _writer_options->dictionary_pagesize = 4 * 1024;
+    _writer_options->page_size = 4 * 1024;
+    _writer_options->rowgroup_size = 16 * 1024; // small row group to force multiple flushes
+
+    ASSIGN_OR_ASSERT_FAIL(auto writer, _create_writer(type_descs));
+    uint64_t seed = 0x9e3779b97f4a7c15ULL;
+    auto make_incompressible = [&seed]() {
+        std::string payload(256, '\0');
+        for (size_t i = 0; i < payload.size(); i += 8) {
+            seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+            memcpy(payload.data() + i, &seed, sizeof(seed));
+        }
+        return payload;
+    };
+    for (int rg = 0; rg < 16; ++rg) {
+        auto c = std::make_shared<Chunk>();
+        auto id_col = Int64Column::create();
+        auto str_col = BinaryColumn::create();
+        for (int i = 0; i < 128; ++i) {
+            id_col->append(rg * 128 + i);
+            std::string val = make_incompressible();
+            str_col->append(Slice(val));
+        }
+        c->append_column(NullableColumn::create(std::move(id_col), NullColumn::create(128, 0)), 0);
+        c->append_column(NullableColumn::create(std::move(str_col), NullColumn::create(128, 0)), 1);
+        ASSERT_OK(writer->write(c.get()));
+    }
+    // After flushing multiple row groups (~512 KB of incompressible payloads), live allocated bytes
+    // must remain bounded instead of growing monotonically with cumulative written bytes.
+    EXPECT_GT(writer->get_written_bytes(), 256 * 1024);
+    EXPECT_LT(writer->get_allocated_bytes(), writer->get_written_bytes() / 4);
+
+    // Writing a small chunk into a fresh row group allocates live buffers, still well below total written bytes.
+    {
+        auto c = std::make_shared<Chunk>();
+        auto id_col = Int64Column::create();
+        auto str_col = BinaryColumn::create();
+        id_col->append(999999);
+        std::string val = make_incompressible();
+        str_col->append(Slice(val));
+        c->append_column(NullableColumn::create(std::move(id_col), NullColumn::create(1, 0)), 0);
+        c->append_column(NullableColumn::create(std::move(str_col), NullColumn::create(1, 0)), 1);
+        ASSERT_OK(writer->write(c.get()));
+        EXPECT_GT(writer->get_allocated_bytes(), 0);
+        EXPECT_LT(writer->get_allocated_bytes(), writer->get_written_bytes() / 2);
+    }
+
+    auto commit = writer->close();
+    ASSERT_OK(commit.io_status);
+    EXPECT_EQ(0, writer->get_allocated_bytes());
 }
 
 } // namespace starrocks::formats

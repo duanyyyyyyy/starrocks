@@ -332,9 +332,10 @@ TEST_F(IcebergRowDeltaSinkTest, rollback_forwards_to_both_sub_sinks) {
     EXPECT_EQ(data_mock->rollback_count, 1);
 }
 
-// Test 7: Verify init() gives the composite sink and both sub-sinks distinct
-// SinkOperatorMemoryManagers.
-TEST_F(IcebergRowDeltaSinkTest, init_wires_distinct_outer_and_sub_sink_mem_managers) {
+// Test 7: Verify init() registers only a single outer SinkOperatorMemoryManager
+// with SinkMemoryManager (sub-sinks do not register duplicate child managers that
+// would double-count writer_occupied_memory or releasable_memory).
+TEST_F(IcebergRowDeltaSinkTest, init_registers_single_outer_mem_manager_covering_sub_sinks) {
     auto query_pool_tracker =
             std::make_unique<MemTracker>(MemTrackerType::QUERY_POOL, -1, "IcebergRowDeltaSinkTest_pool");
     auto query_tracker = std::make_unique<MemTracker>(MemTrackerType::QUERY, -1, "IcebergRowDeltaSinkTest_query");
@@ -351,12 +352,9 @@ TEST_F(IcebergRowDeltaSinkTest, init_wires_distinct_outer_and_sub_sink_mem_manag
     ASSERT_OK(sink.init(&poller, nullptr, &mgr));
 
     auto* outer_mgr = sink.op_mem_mgr();
-    EXPECT_NE(delete_ptr->get_op_mem_mgr(), nullptr);
-    EXPECT_NE(data_ptr->get_op_mem_mgr(), nullptr);
     EXPECT_NE(outer_mgr, nullptr);
-    EXPECT_NE(delete_ptr->get_op_mem_mgr(), data_ptr->get_op_mem_mgr());
-    EXPECT_NE(delete_ptr->get_op_mem_mgr(), outer_mgr);
-    EXPECT_NE(data_ptr->get_op_mem_mgr(), outer_mgr);
+    EXPECT_EQ(delete_ptr->get_op_mem_mgr(), nullptr);
+    EXPECT_EQ(data_ptr->get_op_mem_mgr(), nullptr);
 }
 
 // Test 8: When every row in a chunk routes to the same sub-sink (pure DELETE or

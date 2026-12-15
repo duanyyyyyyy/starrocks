@@ -164,6 +164,7 @@ FileCommitResult ParquetFileWriter::close() {
         }
     }
 
+    _rowgroup_writer = nullptr;
     _writer = nullptr;
     return result;
 }
@@ -177,7 +178,12 @@ int64_t ParquetFileWriter::get_written_bytes() {
 }
 
 int64_t ParquetFileWriter::get_allocated_bytes() {
-    return _memory_pool->bytes_allocated();
+    int64_t arrow_bytes = _memory_pool->bytes_allocated();
+    if (auto* async_out = dynamic_cast<parquet::AsyncParquetOutputStream*>(_output_stream.get())) {
+        arrow_bytes = std::max<int64_t>(0, arrow_bytes - async_out->pinned_io_bytes());
+    }
+    int64_t scratch_bytes = _rowgroup_writer != nullptr ? _rowgroup_writer->retained_scratch_bytes() : 0;
+    return arrow_bytes + scratch_bytes;
 }
 
 int64_t ParquetFileWriter::get_flush_batch_size() {

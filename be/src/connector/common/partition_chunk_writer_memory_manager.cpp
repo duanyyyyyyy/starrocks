@@ -59,7 +59,7 @@ bool PartitionChunkWriterMemoryManager::kill_victim() {
 
     // The flush will decrease the writer flushable memory bytes, so it usually
     // will not be choosed in a short time.
-    const auto filename = victim->out_stream()->filename();
+    const std::string filename = victim->out_stream() ? victim->out_stream()->filename() : victim->partition();
     size_t flush_bytes = victim->get_flushable_bytes();
     const auto result = victim->flush();
     LOG(INFO) << "kill victim: " << filename << ", result: " << result << ", flushable_bytes: " << flush_bytes;

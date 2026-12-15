@@ -123,9 +123,12 @@ public:
 
     bool closed() const override { return _is_closed; };
 
+    int64_t pinned_io_bytes() const { return _pinned_io_bytes->load(std::memory_order_relaxed); }
+
 private:
     formats::AsyncFlushOutputStream* _stream;
     std::shared_ptr<arrow::MemoryPool> _memory_pool;
+    std::shared_ptr<std::atomic<int64_t>> _pinned_io_bytes = std::make_shared<std::atomic<int64_t>>(0);
     bool _is_closed = false;
 };
 
