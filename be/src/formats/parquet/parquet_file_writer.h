@@ -148,10 +148,18 @@ public:
 
     Status write_batch(const std::vector<ChunkPtr>& chunks) override;
 
+    Status write_batch(const std::vector<ChunkPtr>& chunks, std::span<const PermutationItem> permutation) override;
+
+    void set_encode_thread_pool(ThreadPool* pool, int32_t max_threads = 0) override {
+        _encode_thread_pool = pool;
+        _max_encode_threads = max_threads;
+    }
+
     FileCommitResult close() override;
 
 private:
     void _ensure_chunk_writer();
+    bool _can_parallel_encode_columns(const std::vector<ChunkPtr>& chunks, size_t total_rows) const;
     arrow::Result<std::shared_ptr<::parquet::schema::GroupNode>> _make_schema(
             const std::vector<std::string>& file_column_names, const std::vector<TypeDescriptor>& type_descs,
             const std::vector<FileColumnId>& file_column_ids, const std::vector<bool>& nullable);
@@ -179,6 +187,9 @@ private:
     std::shared_ptr<::parquet::ParquetFileWriter> _writer;
     std::shared_ptr<parquet::ChunkWriter> _rowgroup_writer;
     bool _all_single_leaf_columns = false;
+    bool _all_slot_ref_evaluators = false;
+    ThreadPool* _encode_thread_pool = nullptr;
+    int32_t _max_encode_threads = 0;
     const std::function<void()> _rollback_action;
 
     // Zeroes and clears the writer's copy of the key material (the DEK and the AAD prefix).

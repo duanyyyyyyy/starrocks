@@ -19,18 +19,193 @@
 #include <parquet/schema.h>
 
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
 #include <numeric>
 #include <utility>
 
 #include "base/time/timezone_utils.h"
+#include "base/utility/defer_op.h"
 #include "column/chunk.h"
+#include "column/column_helper.h"
+#include "column/nullable_column.h"
 #include "common/compiler_util.h"
 #include "common/statusor.h"
+#include "common/thread/threadpool.h"
 #include "exprs/function_context.h"
 #include "formats/parquet/column_chunk_writer.h"
 #include "formats/parquet/level_builder.h"
+#include "runtime/current_thread.h"
 
 namespace starrocks::parquet {
+namespace {
+
+constexpr size_t kFusedGatherSliceRows = 4096;
+constexpr int32_t kDefaultMaxParallelEncodeThreads = 8;
+
+int column_encode_weight(const TypeDescriptor& type) {
+    switch (type.type) {
+    case TYPE_CHAR:
+    case TYPE_VARCHAR:
+    case TYPE_BINARY:
+    case TYPE_VARBINARY:
+    case TYPE_JSON:
+    case TYPE_ARRAY:
+    case TYPE_MAP:
+    case TYPE_STRUCT:
+    case TYPE_VARIANT:
+        return 3;
+    case TYPE_DECIMAL128:
+    case TYPE_DATETIME:
+    case TYPE_TIME:
+    case TYPE_BIGINT:
+    case TYPE_DOUBLE:
+    case TYPE_DECIMAL64:
+        return 2;
+    default:
+        return 1;
+    }
+}
+
+// Cooperative, deadlock-free parallel column encoder.
+// The caller thread always participates in draining `next_idx`, and only waits for helper tasks
+// that have already begun executing (`active_helpers > 0`). Helper tasks still queued in the
+// thread pool observe `cancelled == true` on entry and return immediately without touching any
+// caller-owned state, making thread-pool starvation deadlock impossible even at 100% saturation.
+struct ParallelColumnEncodeState {
+    std::vector<size_t> col_order;
+    std::function<Status(size_t)> encode_col;
+    std::atomic<size_t> next_idx{0};
+    std::atomic<bool> has_error{false};
+    std::mutex mu;
+    std::condition_variable cv;
+    int active_helpers{0};
+    bool cancelled{false};
+    Status first_error;
+
+    void run_work_loop() {
+        const size_t num_cols = col_order.size();
+        while (!has_error.load(std::memory_order_acquire)) {
+            const size_t order_idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+            if (order_idx >= num_cols) {
+                break;
+            }
+            const size_t col_idx = col_order[order_idx];
+            Status st;
+            try {
+                st = encode_col(col_idx);
+            } catch (const std::exception& e) {
+                st = Status::IOError(fmt::format("write rowgroup error: {}", e.what()));
+            }
+            if (!st.ok()) {
+                has_error.store(true, std::memory_order_release);
+                std::lock_guard<std::mutex> lg(mu);
+                if (first_error.ok()) {
+                    first_error = std::move(st);
+                }
+                break;
+            }
+        }
+    }
+};
+
+Status run_parallel_columns(const std::vector<TypeDescriptor>& type_descs, ThreadPool* pool, int32_t max_threads,
+                            std::function<Status(size_t)> encode_col) {
+    const size_t num_cols = type_descs.size();
+    if (num_cols == 0) {
+        return Status::OK();
+    }
+
+    auto state = std::make_shared<ParallelColumnEncodeState>();
+    state->col_order.resize(num_cols);
+    std::iota(state->col_order.begin(), state->col_order.end(), size_t{0});
+    // Longest-Processing-Time-first ordering starts variable-length string/binary columns first
+    // so they do not become stragglers at the end of a row group.
+    std::stable_sort(state->col_order.begin(), state->col_order.end(), [&](size_t lhs, size_t rhs) {
+        return column_encode_weight(type_descs[lhs]) > column_encode_weight(type_descs[rhs]);
+    });
+    state->encode_col = std::move(encode_col);
+
+    const int32_t pool_max = std::max(1, pool->max_threads());
+    const int32_t requested = max_threads > 0 ? max_threads : std::min(kDefaultMaxParallelEncodeThreads, pool_max);
+    const size_t effective_threads =
+            std::min<size_t>(num_cols, static_cast<size_t>(std::max(1, std::min(requested, pool_max))));
+    const size_t num_helpers = effective_threads > 1 ? effective_threads - 1 : 0;
+
+    MemTracker* mem_tracker = CurrentThread::mem_tracker();
+    for (size_t h = 0; h < num_helpers; ++h) {
+        Status submit_st = pool->submit_func([state, mem_tracker]() {
+            {
+                std::lock_guard<std::mutex> lg(state->mu);
+                if (state->cancelled) {
+                    return;
+                }
+                ++state->active_helpers;
+            }
+            DeferOp done_guard([&]() {
+                std::lock_guard<std::mutex> lg(state->mu);
+                if (--state->active_helpers == 0 && state->cancelled) {
+                    state->cv.notify_one();
+                }
+            });
+            if (mem_tracker != nullptr) {
+                SCOPED_THREAD_LOCAL_MEM_TRACKER_SETTER(mem_tracker);
+                state->run_work_loop();
+            } else {
+                state->run_work_loop();
+            }
+        });
+        if (!submit_st.ok()) {
+            break;
+        }
+    }
+
+    state->run_work_loop();
+
+    std::unique_lock<std::mutex> ul(state->mu);
+    state->cancelled = true;
+    state->cv.wait(ul, [&]() { return state->active_helpers == 0; });
+    state->encode_col = nullptr;
+    return state->first_error;
+}
+
+// Normalize evaluated columns for a single schema field across chunks so every entry in
+// `raw_cols` is non-null, non-const, and shares identical nullability (required by
+// materialize_column_by_permutation).
+void normalize_columns_for_permutation(const TypeDescriptor& type_desc, std::vector<ColumnPtr>& eval_cols,
+                                       std::vector<const Column*>& raw_cols) {
+    bool any_nullable = false;
+    const Column* sample_non_null = nullptr;
+    for (auto& col : eval_cols) {
+        if (col == nullptr) {
+            continue;
+        }
+        if (col->is_constant()) {
+            col = ColumnHelper::materialize_const_column(type_desc, col->size(), std::move(col));
+        }
+        if (col->is_nullable()) {
+            any_nullable = true;
+        }
+        if (sample_non_null == nullptr) {
+            sample_non_null = col.get();
+        }
+    }
+
+    raw_cols.resize(eval_cols.size(), nullptr);
+    for (size_t k = 0; k < eval_cols.size(); ++k) {
+        if (eval_cols[k] == nullptr) {
+            eval_cols[k] = sample_non_null != nullptr ? sample_non_null->clone_empty()
+                                                      : ColumnHelper::create_column(type_desc, any_nullable);
+        }
+        if (any_nullable && !eval_cols[k]->is_nullable()) {
+            eval_cols[k] = NullableColumn::create(eval_cols[k], NullColumn::create(eval_cols[k]->size(), 0));
+        }
+        raw_cols[k] = eval_cols[k].get();
+    }
+}
+
+} // namespace
 
 ChunkWriter::ChunkWriter(::parquet::RowGroupWriter* rg_writer, std::vector<TypeDescriptor> type_descs,
                          std::shared_ptr<::parquet::schema::GroupNode> schema,
@@ -74,6 +249,43 @@ Status ChunkWriter::validate_required_columns(const std::vector<ChunkPtr>& chunk
             }
             ASSIGN_OR_RETURN(ColumnPtr col, _eval_func(chunk.get(), i));
             if (col->has_null()) {
+                return Status::DataQualityError(fmt::format("NULL value in non-nullable column '{}'", field->name()));
+            }
+        }
+    }
+    return Status::OK();
+}
+
+Status ChunkWriter::validate_required_columns(const std::vector<ChunkPtr>& chunks,
+                                              std::span<const PermutationItem> permutation) {
+    RETURN_IF_ERROR(_ensure_initialized());
+    if (!_has_required_fields || permutation.empty()) {
+        return Status::OK();
+    }
+    for (size_t i = 0; i < _type_descs.size(); ++i) {
+        const auto& field = _schema->field(static_cast<int>(i));
+        if (!field->is_required()) {
+            continue;
+        }
+        std::vector<ColumnPtr> eval_cols(chunks.size());
+        bool any_has_null = false;
+        for (size_t k = 0; k < chunks.size(); ++k) {
+            if (chunks[k] == nullptr || chunks[k]->num_rows() == 0) {
+                continue;
+            }
+            ASSIGN_OR_RETURN(eval_cols[k], _eval_func(chunks[k].get(), i));
+            if (eval_cols[k]->has_null()) {
+                any_has_null = true;
+            }
+        }
+        if (!any_has_null) {
+            continue;
+        }
+        for (const auto& item : permutation) {
+            DCHECK_LT(item.chunk_index, eval_cols.size());
+            const auto& col = eval_cols[item.chunk_index];
+            DCHECK(col != nullptr);
+            if (col->is_null(item.index_in_chunk)) {
                 return Status::DataQualityError(fmt::format("NULL value in non-nullable column '{}'", field->name()));
             }
         }
@@ -189,6 +401,167 @@ Status ChunkWriter::write_columns(const std::vector<ChunkPtr>& chunks, bool all_
         }
     }
     return Status::OK();
+}
+
+Status ChunkWriter::write_columns_parallel(const std::vector<ChunkPtr>& chunks, ThreadPool* pool, int32_t max_threads) {
+    RETURN_IF_ERROR(_ensure_initialized());
+    DCHECK(_rg_writer != nullptr);
+    DCHECK(pool != nullptr);
+
+    const size_t num_cols = _type_descs.size();
+    std::vector<::parquet::ColumnWriter*> col_writers(num_cols, nullptr);
+    for (size_t i = 0; i < num_cols; ++i) {
+        col_writers[i] = _rg_writer->column(static_cast<int>(i));
+    }
+
+    return run_parallel_columns(_type_descs, pool, max_threads, [&](size_t col_idx) -> Status {
+        ColumnChunkWriter leaf_writer(col_writers[col_idx]);
+        auto write_leaf_column = [&leaf_writer](const LevelBuilderResult& result) { leaf_writer.write(result); };
+        for (const auto& chunk : chunks) {
+            if (chunk == nullptr || chunk->num_rows() == 0) {
+                continue;
+            }
+            ASSIGN_OR_RETURN(ColumnPtr col, _eval_func(chunk.get(), col_idx));
+            LevelBuilderContext ctx(chunk->num_rows());
+            RETURN_IF_ERROR(_level_builders[col_idx]->write(ctx, col, write_leaf_column));
+        }
+        return Status::OK();
+    });
+}
+
+Status ChunkWriter::write_columns_by_permutation(const std::vector<ChunkPtr>& chunks,
+                                                 std::span<const PermutationItem> permutation,
+                                                 bool all_single_leaf_columns) {
+    RETURN_IF_ERROR(_ensure_initialized());
+    DCHECK(_rg_writer != nullptr);
+    if (chunks.empty() || permutation.empty()) {
+        return Status::OK();
+    }
+
+    const size_t total_rows = permutation.size();
+    const size_t slice_cap = std::min(kFusedGatherSliceRows, total_rows);
+
+    if (all_single_leaf_columns) {
+        for (size_t i = 0; i < _type_descs.size(); ++i) {
+            std::vector<ColumnPtr> eval_cols(chunks.size());
+            for (size_t k = 0; k < chunks.size(); ++k) {
+                if (chunks[k] != nullptr && chunks[k]->num_rows() > 0) {
+                    ASSIGN_OR_RETURN(eval_cols[k], _eval_func(chunks[k].get(), i));
+                }
+            }
+            std::vector<const Column*> raw_cols;
+            normalize_columns_for_permutation(_type_descs[i], eval_cols, raw_cols);
+
+            auto* col_writer = _rg_writer->NextColumn();
+            ColumnChunkWriter leaf_writer(col_writer);
+            auto write_leaf_column = [&leaf_writer](const LevelBuilderResult& result) { leaf_writer.write(result); };
+
+            ASSIGN_OR_RETURN(bool handled,
+                             _level_builders[i]->write_by_permutation(raw_cols, permutation, write_leaf_column));
+            if (handled) {
+                continue;
+            }
+
+            MutableColumnPtr scratch = raw_cols[0]->clone_empty();
+            scratch->reserve(slice_cap);
+
+            for (size_t offset = 0; offset < total_rows; offset += kFusedGatherSliceRows) {
+                const size_t n = std::min(kFusedGatherSliceRows, total_rows - offset);
+                scratch->reset_column();
+                materialize_column_by_permutation(scratch.get(), raw_cols, permutation.subspan(offset, n));
+                LevelBuilderContext ctx(n);
+                RETURN_IF_ERROR(_level_builders[i]->write(ctx, scratch, write_leaf_column));
+            }
+        }
+        return Status::OK();
+    }
+
+    // Multi-leaf nested schemas (STRUCT / MAP / VARIANT) write into a buffered row group
+    // slice-by-slice without materializing a full sorted copy of all chunks.
+    const size_t num_cols = _type_descs.size();
+    std::vector<std::vector<ColumnPtr>> eval_cols(num_cols, std::vector<ColumnPtr>(chunks.size()));
+    std::vector<std::vector<const Column*>> raw_cols(num_cols);
+    std::vector<MutableColumnPtr> scratch_cols(num_cols);
+    for (size_t i = 0; i < num_cols; ++i) {
+        for (size_t k = 0; k < chunks.size(); ++k) {
+            if (chunks[k] != nullptr && chunks[k]->num_rows() > 0) {
+                ASSIGN_OR_RETURN(eval_cols[i][k], _eval_func(chunks[k].get(), i));
+            }
+        }
+        normalize_columns_for_permutation(_type_descs[i], eval_cols[i], raw_cols[i]);
+        scratch_cols[i] = raw_cols[i][0]->clone_empty();
+        scratch_cols[i]->reserve(slice_cap);
+    }
+
+    for (size_t offset = 0; offset < total_rows; offset += kFusedGatherSliceRows) {
+        const size_t n = std::min(kFusedGatherSliceRows, total_rows - offset);
+        const auto slice = permutation.subspan(offset, n);
+        LevelBuilderContext ctx(n);
+        int leaf_column_idx = 0;
+        auto write_leaf_column = [&](const LevelBuilderResult& result) {
+            auto leaf_column_writer = ColumnChunkWriter(_rg_writer->column(leaf_column_idx));
+            leaf_column_writer.write(result);
+            _estimated_buffered_bytes[leaf_column_idx] = leaf_column_writer.estimated_buffered_value_bytes();
+            ++leaf_column_idx;
+        };
+        for (size_t i = 0; i < num_cols; ++i) {
+            scratch_cols[i]->reset_column();
+            materialize_column_by_permutation(scratch_cols[i].get(), raw_cols[i], slice);
+            RETURN_IF_ERROR(_level_builders[i]->write(ctx, scratch_cols[i], write_leaf_column));
+        }
+    }
+    return Status::OK();
+}
+
+Status ChunkWriter::write_columns_by_permutation_parallel(const std::vector<ChunkPtr>& chunks,
+                                                          std::span<const PermutationItem> permutation,
+                                                          ThreadPool* pool, int32_t max_threads) {
+    RETURN_IF_ERROR(_ensure_initialized());
+    DCHECK(_rg_writer != nullptr);
+    DCHECK(pool != nullptr);
+    if (chunks.empty() || permutation.empty()) {
+        return Status::OK();
+    }
+
+    const size_t num_cols = _type_descs.size();
+    const size_t total_rows = permutation.size();
+    const size_t slice_cap = std::min(kFusedGatherSliceRows, total_rows);
+
+    std::vector<::parquet::ColumnWriter*> col_writers(num_cols, nullptr);
+    for (size_t i = 0; i < num_cols; ++i) {
+        col_writers[i] = _rg_writer->column(static_cast<int>(i));
+    }
+
+    return run_parallel_columns(_type_descs, pool, max_threads, [&](size_t col_idx) -> Status {
+        std::vector<ColumnPtr> eval_cols(chunks.size());
+        for (size_t k = 0; k < chunks.size(); ++k) {
+            if (chunks[k] != nullptr && chunks[k]->num_rows() > 0) {
+                ASSIGN_OR_RETURN(eval_cols[k], _eval_func(chunks[k].get(), col_idx));
+            }
+        }
+        std::vector<const Column*> raw_cols;
+        normalize_columns_for_permutation(_type_descs[col_idx], eval_cols, raw_cols);
+
+        ColumnChunkWriter leaf_writer(col_writers[col_idx]);
+        auto write_leaf_column = [&leaf_writer](const LevelBuilderResult& result) { leaf_writer.write(result); };
+
+        ASSIGN_OR_RETURN(bool handled,
+                         _level_builders[col_idx]->write_by_permutation(raw_cols, permutation, write_leaf_column));
+        if (handled) {
+            return Status::OK();
+        }
+
+        MutableColumnPtr scratch = raw_cols[0]->clone_empty();
+        scratch->reserve(slice_cap);
+        for (size_t offset = 0; offset < total_rows; offset += kFusedGatherSliceRows) {
+            const size_t n = std::min(kFusedGatherSliceRows, total_rows - offset);
+            scratch->reset_column();
+            materialize_column_by_permutation(scratch.get(), raw_cols, permutation.subspan(offset, n));
+            LevelBuilderContext ctx(n);
+            RETURN_IF_ERROR(_level_builders[col_idx]->write(ctx, scratch, write_leaf_column));
+        }
+        return Status::OK();
+    });
 }
 
 void ChunkWriter::close() {

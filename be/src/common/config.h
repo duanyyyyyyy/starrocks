@@ -2779,6 +2779,9 @@ CONF_mInt64(connector_sink_memtable_max_bytes, "134217728"); // 128MB
 CONF_mInt32(connector_sink_memtable_max_inflight_flushes, "1");
 // Thread count for the dedicated connector sink MemTable flush compute pool (0 = CpuInfo::num_cores()).
 CONF_Int32(connector_sink_memtable_flush_threads, "0");
+// Maximum parallel column encoding threads per large Parquet row group in connector sink MemTable flushes
+// (0 = auto up to 8 threads, 1 = disabled).
+CONF_mInt32(connector_sink_memtable_column_encode_threads, "0");
 
 // .crm file can be removed after 1day.
 CONF_mInt32(unused_crm_file_threshold_second, "86400" /** 1day **/);

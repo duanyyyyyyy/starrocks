@@ -31,10 +31,12 @@
 
 #include <functional>
 #include <memory>
+#include <span>
 #include <utility>
 #include <vector>
 
 #include "column/column.h"
+#include "column/sorting/sort_permute.h"
 #include "column/vectorized_fwd.h"
 #include "common/status.h"
 #include "fs/fs.h"
@@ -49,6 +51,7 @@ class GroupNode;
 } // namespace parquet
 namespace starrocks {
 class Chunk;
+class ThreadPool;
 template <typename T>
 class StatusOr;
 } // namespace starrocks
@@ -74,9 +77,20 @@ public:
 
     Status validate_required_columns(const std::vector<ChunkPtr>& chunks);
 
+    Status validate_required_columns(const std::vector<ChunkPtr>& chunks, std::span<const PermutationItem> permutation);
+
     Status write(Chunk* chunk);
 
     Status write_columns(const std::vector<ChunkPtr>& chunks, bool all_single_leaf_columns);
+
+    Status write_columns_parallel(const std::vector<ChunkPtr>& chunks, ThreadPool* pool, int32_t max_threads);
+
+    Status write_columns_by_permutation(const std::vector<ChunkPtr>& chunks,
+                                        std::span<const PermutationItem> permutation, bool all_single_leaf_columns);
+
+    Status write_columns_by_permutation_parallel(const std::vector<ChunkPtr>& chunks,
+                                                 std::span<const PermutationItem> permutation, ThreadPool* pool,
+                                                 int32_t max_threads);
 
     void close();
 

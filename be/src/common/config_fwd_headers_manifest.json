@@ -362,6 +362,7 @@
         "connector_sink_memtable_max_bytes",
         "connector_sink_memtable_max_inflight_flushes",
         "connector_sink_memtable_flush_threads",
+        "connector_sink_memtable_column_encode_threads",
         "connector_sink_mem_high_watermark_ratio",
         "connector_sink_mem_low_watermark_ratio",
         "connector_sink_mem_urgent_space_ratio"

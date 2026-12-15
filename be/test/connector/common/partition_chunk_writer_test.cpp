@@ -2306,5 +2306,368 @@ TEST_F(PartitionChunkWriterTest, spill_writer_unsorted_uses_memtable_and_falls_b
     EXPECT_EQ((std::vector<int32_t>{1, 2, 3, 4}), values);
 }
 
+TEST_F(PartitionChunkWriterTest, sort_chunks_to_permutation_handles_const_null_and_shared_columns) {
+    // Build 3 chunks with 2 columns: (VARCHAR, BIGINT)
+    // Chunk 0: ConstColumn("b"), BIGINT {10, 30}
+    // Chunk 1: only_null() VARCHAR, BIGINT {5, 15}
+    // Chunk 2: Nullable VARCHAR {"a", NULL, "b"}, BIGINT {20, 1, 25}
+    auto make_nullable_i64 = [](std::initializer_list<int64_t> vals) {
+        auto data = Int64Column::create();
+        auto nulls = NullColumn::create();
+        for (int64_t v : vals) {
+            data->append(v);
+            nulls->append(0);
+        }
+        return NullableColumn::create(std::move(data), std::move(nulls));
+    };
+    auto make_c0 = [&]() {
+        auto c = std::make_shared<Chunk>();
+        auto inner = BinaryColumn::create();
+        inner->append(Slice("b"));
+        c->append_column(ConstColumn::create(std::move(inner), 2), 0);
+        c->append_column(make_nullable_i64({10, 30}), 1);
+        return c;
+    };
+    auto make_c1 = [&]() {
+        auto c = std::make_shared<Chunk>();
+        c->append_column(ColumnHelper::create_const_null_column(2), 0);
+        c->append_column(make_nullable_i64({5, 15}), 1);
+        return c;
+    };
+    auto make_c2 = [&]() {
+        auto c = std::make_shared<Chunk>();
+        auto s = BinaryColumn::create();
+        s->append(Slice("a"));
+        s->append(Slice("sentinel"));
+        s->append(Slice("b"));
+        auto nulls = NullColumn::create();
+        nulls->append(0);
+        nulls->append(1);
+        nulls->append(0);
+        c->append_column(NullableColumn::create(std::move(s), std::move(nulls)), 0);
+        c->append_column(make_nullable_i64({20, 1, 25}), 1);
+        return c;
+    };
+
+    auto c0 = make_c0();
+    auto c1 = make_c1();
+    auto c2 = make_c2();
+    // Hold an extra reference to c2's nullable column to verify COW prevents in-place mutation.
+    ColumnPtr shared_col_ref = c2->get_column_by_index(0);
+    ASSERT_GT(shared_col_ref->use_count(), 1);
+
+    SortOrdering ordering;
+    ordering.sort_key_idxes = {0, 1};
+    // Key 0: VARCHAR ASC NULLS FIRST; Key 1: BIGINT DESC NULLS LAST
+    ordering.sort_descs.descs.emplace_back(true, true);
+    ordering.sort_descs.descs.emplace_back(false, false);
+
+    std::atomic<bool> cancelled{false};
+    Permutation perm;
+    std::vector<ChunkPtr> chunks{c0, c1, c2};
+    ASSERT_OK(sort_chunks_to_permutation(chunks, ordering, {}, cancelled, &perm));
+    ASSERT_EQ(7, perm.size());
+
+    // Expected order:
+    // (NULL, 15), (NULL, 5), (NULL, 1), ("a", 20), ("b", 30), ("b", 25), ("b", 10)
+    struct Row {
+        bool is_null;
+        std::string s;
+        int64_t v;
+    };
+    std::vector<Row> got;
+    for (const auto& p : perm) {
+        const auto& src = chunks[p.chunk_index];
+        bool is_null = src->get_column_by_index(0)->is_null(p.index_in_chunk);
+        std::string s = is_null ? "" : src->get_column_by_index(0)->get(p.index_in_chunk).get_slice().to_string();
+        int64_t v = src->get_column_by_index(1)->get(p.index_in_chunk).get_int64();
+        got.push_back({is_null, s, v});
+    }
+    EXPECT_TRUE(got[0].is_null && got[0].v == 15);
+    EXPECT_TRUE(got[1].is_null && got[1].v == 5);
+    EXPECT_TRUE(got[2].is_null && got[2].v == 1);
+    EXPECT_TRUE(!got[3].is_null && got[3].s == "a" && got[3].v == 20);
+    EXPECT_TRUE(!got[4].is_null && got[4].s == "b" && got[4].v == 30);
+    EXPECT_TRUE(!got[5].is_null && got[5].s == "b" && got[5].v == 25);
+    EXPECT_TRUE(!got[6].is_null && got[6].s == "b" && got[6].v == 10);
+
+    // Original shared nullable column data slot for the NULL row must remain untouched ("sentinel").
+    const auto* orig_nullable = down_cast<const NullableColumn*>(shared_col_ref.get());
+    const auto* orig_bin = down_cast<const BinaryColumn*>(orig_nullable->data_column().get());
+    EXPECT_EQ("sentinel", orig_bin->get_slice(1).to_string());
+}
+
+TEST_F(PartitionChunkWriterTest, memtable_writer_sorted_async_fused_gather_and_rollover) {
+    SCOPED_UPDATE(bool, config::enable_connector_sink_memtable, true);
+    SCOPED_UPDATE(int64_t, config::connector_sink_memtable_max_bytes, 64);
+    SCOPED_UPDATE(int32_t, config::connector_sink_memtable_max_inflight_flushes, 2);
+
+    ConnectorSinkMemTableExecutor executor;
+    ASSERT_OK(executor.init());
+
+    std::mutex mu;
+    std::vector<std::vector<int32_t>> committed_file_rows;
+    std::atomic<int> perm_batch_calls{0};
+
+    class SortedRecordingWriter final : public formats::FileWriter {
+    public:
+        SortedRecordingWriter(std::mutex* mu, std::vector<std::vector<int32_t>>* files, std::atomic<int>* perm_calls)
+                : _mu(mu), _files(files), _perm_calls(perm_calls) {}
+        Status init() override { return Status::OK(); }
+        int64_t get_written_bytes() override { return _bytes; }
+        int64_t get_allocated_bytes() override { return 0; }
+        int64_t get_flush_batch_size() override { return 64; }
+        Status write(Chunk* chunk) override { return Status::InternalError("unexpected scalar write()"); }
+        bool supports_batch_write() const override { return true; }
+        Status write_batch(const std::vector<ChunkPtr>& chunks, std::span<const PermutationItem> permutation) override {
+            _perm_calls->fetch_add(1);
+            for (const auto& p : permutation) {
+                int32_t val = chunks[p.chunk_index]->get_column_by_index(0)->get(p.index_in_chunk).get_int32();
+                _rows.push_back(val);
+                _bytes += sizeof(int32_t);
+            }
+            return Status::OK();
+        }
+        FileCommitResult close() override {
+            {
+                std::lock_guard<std::mutex> l(*_mu);
+                _files->push_back(_rows);
+            }
+            formats::FileStatistics stats;
+            stats.record_count = static_cast<int64_t>(_rows.size());
+            stats.file_size = _bytes;
+            return FileCommitResult{.io_status = Status::OK(),
+                                    .format = formats::PARQUET,
+                                    .file_statistics = std::move(stats),
+                                    .location = "path/to/sorted.parquet"};
+        }
+
+    private:
+        std::mutex* _mu;
+        std::vector<std::vector<int32_t>>* _files;
+        std::atomic<int>* _perm_calls;
+        std::vector<int32_t> _rows;
+        int64_t _bytes = 0;
+    };
+
+    class SortedRecordingFactory final : public formats::FileWriterFactory {
+    public:
+        SortedRecordingFactory(std::mutex* mu, std::vector<std::vector<int32_t>>* files, std::atomic<int>* perm_calls)
+                : _mu(mu), _files(files), _perm_calls(perm_calls) {}
+        Status init() override { return Status::OK(); }
+        int64_t preferred_memtable_bytes() const override { return 64; }
+        StatusOr<WriterAndStream> create(const std::string&) const override {
+            WriterAndStream ws;
+            ws.writer = std::make_unique<SortedRecordingWriter>(_mu, _files, _perm_calls);
+            ws.stream = std::make_unique<Stream>(std::make_unique<MockFile>(), nullptr, nullptr);
+            return ws;
+        }
+
+    private:
+        std::mutex* _mu;
+        std::vector<std::vector<int32_t>>* _files;
+        std::atomic<int>* _perm_calls;
+    };
+
+    auto factory = std::make_shared<SortedRecordingFactory>(&mu, &committed_file_rows, &perm_batch_calls);
+    auto location_provider = std::make_shared<LocationProvider>("base_path", "ffffff", 0, 0, "parquet");
+    auto evaluators = std::make_shared<std::vector<std::unique_ptr<ColumnEvaluator>>>(
+            ColumnSlotIdEvaluator::from_types({TYPE_INT_DESC}));
+    auto ordering = std::make_shared<SortOrdering>();
+    ordering->sort_key_idxes = {0};
+    ordering->sort_descs.descs.emplace_back(true, true);
+
+    auto make_chunk = [](std::initializer_list<int32_t> vals) {
+        auto c = std::make_shared<Chunk>();
+        auto col = Int32Column::create();
+        for (int32_t v : vals) {
+            col->append(v);
+        }
+        c->append_column(std::move(col), 0);
+        return c;
+    };
+    const int64_t two_chunk_bytes = static_cast<int64_t>(make_chunk({1, 2, 3, 4})->bytes_usage()) * 2;
+
+    // max_file_size triggers rollover after 2 chunks (file 1), and finish() commits file 2.
+    auto ctx = std::make_shared<BufferPartitionChunkWriterContext>();
+    ctx->file_writer_factory = factory;
+    ctx->location_provider = location_provider;
+    ctx->max_file_size = two_chunk_bytes;
+    ctx->is_default_partition = false;
+    ctx->state = _runtime_state.get();
+    ctx->memtable_executor = &executor;
+    ctx->column_evaluators = evaluators;
+    ctx->sort_ordering = ordering;
+    MemTablePartitionChunkWriter writer("p1", {}, ctx);
+    MockPoller poller;
+    std::atomic<int> commits{0};
+    writer.set_io_poller(&poller);
+    writer.set_commit_callback([&](const CommitResult& r) {
+        ASSERT_OK(r.file_result.io_status);
+        commits.fetch_add(1);
+    });
+    writer.set_error_handler([](const Status& st) { FAIL() << st; });
+    ASSERT_OK(writer.init());
+
+    // File 1 chunks (unsorted across chunks)
+    ASSERT_OK(writer.write(make_chunk({40, 10, 30, 20})));
+    ASSERT_OK(writer.write(make_chunk({5, 35, 15, 25})));
+    // File 2 chunk
+    ASSERT_OK(writer.write(make_chunk({9, 2, 7, 1})));
+    ASSERT_OK(writer.finish());
+    ASSERT_TRUE(Awaitility().timeout(5000).until([&]() { return writer.is_finished(); }));
+    ASSERT_OK(writer.status());
+
+    EXPECT_EQ(2, commits.load());
+    EXPECT_GE(perm_batch_calls.load(), 2);
+    ASSERT_EQ(2, committed_file_rows.size());
+    EXPECT_EQ((std::vector<int32_t>{5, 10, 15, 20, 25, 30, 35, 40}), committed_file_rows[0]);
+    EXPECT_EQ((std::vector<int32_t>{1, 2, 7, 9}), committed_file_rows[1]);
+}
+
+TEST_F(PartitionChunkWriterTest, spill_writer_sorted_uses_memtable_fused_sort_and_falls_back_to_spill) {
+    SCOPED_UPDATE(bool, config::enable_connector_sink_memtable, true);
+    std::string fs_base_path = "base_path_sorted_spill";
+    std::filesystem::create_directories(fs_base_path + "/c1");
+    DeferOp cleanup([&]() { std::filesystem::remove_all(fs_base_path); });
+
+    ConnectorSinkMemTableExecutor memtable_executor;
+    ASSERT_OK(memtable_executor.init());
+
+    std::mutex mu;
+    std::vector<std::vector<int32_t>> committed_files_rows;
+    std::atomic<int> perm_batch_calls{0};
+    std::atomic<int> create_calls{0};
+
+    class SortedDualWriter final : public formats::FileWriter {
+    public:
+        SortedDualWriter(std::mutex* mu, std::vector<std::vector<int32_t>>* files, std::atomic<int>* perm_calls)
+                : _mu(mu), _files(files), _perm_calls(perm_calls) {}
+        Status init() override { return Status::OK(); }
+        int64_t get_written_bytes() override { return _bytes; }
+        int64_t get_allocated_bytes() override { return 0; }
+        int64_t get_flush_batch_size() override { return 1024 * 1024; }
+        Status write(Chunk* chunk) override {
+            const auto& col = chunk->get_column_by_index(0);
+            for (size_t i = 0; i < col->size(); ++i) {
+                _rows.push_back(col->get(i).get_int32());
+            }
+            _bytes += static_cast<int64_t>(chunk->bytes_usage());
+            return Status::OK();
+        }
+        bool supports_batch_write() const override { return true; }
+        Status write_batch(const std::vector<ChunkPtr>& chunks, std::span<const PermutationItem> permutation) override {
+            _perm_calls->fetch_add(1);
+            for (const auto& p : permutation) {
+                _rows.push_back(chunks[p.chunk_index]->get_column_by_index(0)->get(p.index_in_chunk).get_int32());
+                _bytes += sizeof(int32_t);
+            }
+            return Status::OK();
+        }
+        FileCommitResult close() override {
+            {
+                std::lock_guard<std::mutex> l(*_mu);
+                _files->push_back(_rows);
+            }
+            formats::FileStatistics stats;
+            stats.record_count = static_cast<int64_t>(_rows.size());
+            stats.file_size = _bytes;
+            return FileCommitResult{.io_status = Status::OK(),
+                                    .format = formats::PARQUET,
+                                    .file_statistics = std::move(stats),
+                                    .location = "path/to/sorted_dual.parquet"};
+        }
+
+    private:
+        std::mutex* _mu;
+        std::vector<std::vector<int32_t>>* _files;
+        std::atomic<int>* _perm_calls;
+        std::vector<int32_t> _rows;
+        int64_t _bytes = 0;
+    };
+
+    class SortedDualFactory final : public formats::FileWriterFactory {
+    public:
+        SortedDualFactory(std::mutex* mu, std::vector<std::vector<int32_t>>* files, std::atomic<int>* perm_calls,
+                          std::atomic<int>* create_calls)
+                : _mu(mu), _files(files), _perm_calls(perm_calls), _create_calls(create_calls) {}
+        Status init() override { return Status::OK(); }
+        int64_t preferred_memtable_bytes() const override { return 4096; }
+        StatusOr<WriterAndStream> create(const std::string&) const override {
+            _create_calls->fetch_add(1);
+            WriterAndStream ws;
+            ws.writer = std::make_unique<SortedDualWriter>(_mu, _files, _perm_calls);
+            ws.stream = std::make_unique<Stream>(std::make_unique<MockFile>(), nullptr, nullptr);
+            return ws;
+        }
+
+    private:
+        std::mutex* _mu;
+        std::vector<std::vector<int32_t>>* _files;
+        std::atomic<int>* _perm_calls;
+        std::atomic<int>* _create_calls;
+    };
+
+    parquet::Utils::SlotDesc slot_descs[] = {{"c1", TYPE_INT_DESC}, {""}};
+    TupleDescriptor* tuple_desc = parquet::Utils::create_tuple_descriptor(_runtime_state.get(), &_pool, slot_descs);
+
+    auto ordering = std::make_shared<SortOrdering>();
+    ordering->sort_key_idxes = {0};
+    ordering->sort_descs.descs.emplace_back(true, true);
+
+    auto factory = std::make_shared<SortedDualFactory>(&mu, &committed_files_rows, &perm_batch_calls, &create_calls);
+    auto location_provider = std::make_shared<LocationProvider>(fs_base_path, "ffffff", 0, 0, "parquet");
+    auto ctx = std::make_shared<SpillPartitionChunkWriterContext>(
+            SpillPartitionChunkWriterContext{{factory, location_provider, 1024LL * 1024, false},
+                                             nullptr,
+                                             _runtime_state.get(),
+                                             _spill_executor.get(),
+                                             tuple_desc,
+                                             nullptr,
+                                             ordering});
+    ctx->memtable_executor = &memtable_executor;
+
+    SpillPartitionChunkWriter writer("c1", {}, ctx);
+    MockPoller poller;
+    std::atomic<int> committed_files{0};
+    writer.set_io_poller(&poller);
+    writer.set_commit_callback([&](const CommitResult& r) {
+        ASSERT_OK(r.file_result.io_status);
+        committed_files.fetch_add(1);
+    });
+    writer.set_error_handler([](const Status& st) { FAIL() << st; });
+    ASSERT_OK(writer.init());
+    EXPECT_EQ(0, create_calls.load());
+
+    auto make_chunk = [&](int32_t v0, int32_t v1) {
+        ChunkPtr c = RuntimeChunkHelper::new_chunk(*tuple_desc, 2);
+        c->get_column_raw_ptr_by_index(0)->append_datum(Datum(v0));
+        c->get_column_raw_ptr_by_index(0)->append_datum(Datum(v1));
+        return c;
+    };
+
+    // Batch 1: written in MemTable sorted mode; victim flush commits sorted file 1 and switches to spill mode.
+    ASSERT_OK(writer.write(make_chunk(30, 10)));
+    ASSERT_OK(writer.write(make_chunk(40, 20)));
+    ASSERT_OK(writer.flush());
+
+    // Batch 2: now in spill mode; flush() spills sorted run to disk, finish() merges into sorted file 2.
+    ASSERT_OK(writer.write(make_chunk(90, 50)));
+    ASSERT_OK(writer.flush());
+    ASSERT_OK(writer.wait_flush());
+    ASSERT_OK(writer.write(make_chunk(80, 60)));
+    ASSERT_OK(writer.flush());
+    ASSERT_OK(writer.wait_flush());
+    ASSERT_OK(writer.finish());
+    ASSERT_TRUE(Awaitility().timeout(5000).until([&]() { return writer.is_finished(); }));
+    ASSERT_OK(writer.status());
+
+    EXPECT_GE(perm_batch_calls.load(), 1);
+    EXPECT_EQ(2, committed_files.load());
+    ASSERT_EQ(2, committed_files_rows.size());
+    EXPECT_EQ((std::vector<int32_t>{10, 20, 30, 40}), committed_files_rows[0]);
+    EXPECT_EQ((std::vector<int32_t>{50, 60, 80, 90}), committed_files_rows[1]);
+}
+
 } // namespace
 } // namespace starrocks::connector

@@ -70,6 +70,8 @@ struct PartitionChunkWriterContext {
 struct BufferPartitionChunkWriterContext : PartitionChunkWriterContext {
     RuntimeState* state = nullptr;
     ConnectorSinkMemTableExecutor* memtable_executor = nullptr;
+    std::shared_ptr<std::vector<std::unique_ptr<ColumnEvaluator>>> column_evaluators;
+    std::shared_ptr<SortOrdering> sort_ordering;
 };
 
 struct SpillPartitionChunkWriterContext : PartitionChunkWriterContext {

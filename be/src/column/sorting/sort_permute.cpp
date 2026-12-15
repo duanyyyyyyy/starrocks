@@ -32,6 +32,7 @@
 #include "column/object_column.h"
 #include "column/sorting/sorting.h"
 #include "column/struct_column.h"
+#include "column/variant_column.h"
 #include "column/vectorized_fwd.h"
 #include "common/status.h"
 #include "gutil/casts.h"
@@ -228,6 +229,8 @@ public:
     }
 
     Status do_visit(JsonColumn* dst) { return generic_visit(dst); }
+
+    Status do_visit(VariantColumn* dst) { return generic_visit(dst); }
 
     Status visit(GeoColumn* dst) override;
 

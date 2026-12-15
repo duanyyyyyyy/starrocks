@@ -16,13 +16,19 @@
 
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
+#include "column/sorting/sort_permute.h"
 #include "column/vectorized_fwd.h"
 #include "common/status.h"
 #include "common/statusor.h"
 #include "formats/file_commit_result.h"
+
+namespace starrocks {
+class ThreadPool;
+} // namespace starrocks
 
 namespace starrocks::formats {
 
@@ -49,6 +55,14 @@ public:
         }
         return Status::OK();
     }
+    // Write `chunks` in the row order specified by `permutation` (each item addresses
+    // {chunk_index, index_in_chunk}). Formats that support batch writing (e.g. Parquet)
+    // gather rows column-at-a-time in small cache-resident slices directly into column encoders
+    // without materializing a full sorted copy of the input chunks.
+    virtual Status write_batch(const std::vector<ChunkPtr>& chunks, std::span<const PermutationItem> permutation);
+    // Optional compute pool for intra-row-group parallel column encoding on large batches.
+    // max_threads == 1 disables parallel column encoding; 0 selects an automatic default.
+    virtual void set_encode_thread_pool(ThreadPool* pool, int32_t max_threads = 0) {}
     virtual FileCommitResult close() = 0;
 };
 

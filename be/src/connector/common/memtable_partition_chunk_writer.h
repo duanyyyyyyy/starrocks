@@ -19,9 +19,11 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string>
 #include <vector>
 
+#include "column/sorting/sort_permute.h"
 #include "common/thread/threadpool.h"
 #include "connector/common/chunk_memtable.h"
 #include "connector/common/partition_chunk_writer.h"
@@ -31,6 +33,14 @@ class MemTracker;
 } // namespace starrocks
 
 namespace starrocks::connector {
+
+// Computes a global sort permutation across `chunks` using only the sort-key columns specified
+// by `sort_ordering`, avoiding merging or copying non-key columns. When `key_evaluators` is
+// non-empty, `key_evaluators[k]` evaluates the k-th sort key on each chunk; otherwise
+// `sort_ordering.sort_key_idxes[k]` indexes directly into chunk columns.
+Status sort_chunks_to_permutation(const std::vector<ChunkPtr>& chunks, const SortOrdering& sort_ordering,
+                                  std::span<ColumnEvaluator* const> key_evaluators, const std::atomic<bool>& cancelled,
+                                  Permutation* permutation);
 
 // PartitionChunkWriter backed by an active ChunkMemTable and an optional per-writer SERIAL
 // ThreadPoolToken on ConnectorSinkMemTableExecutor.
@@ -74,17 +84,29 @@ public:
     }
 
 private:
+    bool _is_sorted() const { return _sort_ordering != nullptr && !_sort_ordering->sort_key_idxes.empty(); }
+
+    Status _ensure_sort_key_evaluators();
+
     Status _wait_for_inflight_slot();
 
-    Status _seal_and_submit(bool close_file);
+    Status _seal_and_submit(bool close_file, bool wait_for_slot);
 
     Status _execute_flush(MemTableBatch batch, bool close_file);
 
     ChunkMemTable _active_memtable;
+    int64_t _rowgroup_target_bytes = 0;
     int64_t _memtable_max_bytes = 0;
     int32_t _max_inflight_flushes = 1;
+    RuntimeState* _state = nullptr;
+    ThreadPool* _encode_thread_pool = nullptr;
     std::unique_ptr<ThreadPoolToken> _flush_token;
     MemTracker* _mem_tracker = nullptr;
+
+    std::shared_ptr<std::vector<std::unique_ptr<ColumnEvaluator>>> _source_column_evaluators;
+    std::shared_ptr<SortOrdering> _sort_ordering;
+    std::vector<std::unique_ptr<ColumnEvaluator>> _sort_key_evaluators;
+    bool _sort_key_evaluators_initialized = false;
 
     std::atomic<int64_t> _inflight_flush_bytes{0};
     std::atomic<int32_t> _inflight_flush_count{0};

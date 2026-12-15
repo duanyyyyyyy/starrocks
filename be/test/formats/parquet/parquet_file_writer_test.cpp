@@ -37,6 +37,7 @@
 #include "column/nullable_column.h"
 #include "column/struct_column.h"
 #include "common/config_exec_fwd.h"
+#include "common/thread/threadpool.h"
 #include "formats/parquet/file_reader.h"
 #include "formats/parquet/level_builder.h"
 #include "formats/parquet/parquet_test_util/util.h"
@@ -2701,6 +2702,536 @@ TEST_F(ParquetFileWriterTest, TestWriteBatchWithModularEncryption) {
     auto read_chunk = _read_chunk(type_descs);
     ASSERT_NE(read_chunk, nullptr);
     parquet::Utils::assert_equal_chunk(expected.get(), read_chunk.get());
+}
+
+TEST_F(ParquetFileWriterTest, TestWriteBatchByPermutationFusedGatherAcrossSlicesAndTypes) {
+    // Tests column-at-a-time fused selective gather across >4096 rows (multiple 4096-row gather slices),
+    // 2 row groups, ConstColumn, only_null(), nullable/non-nullable mix, DECIMAL128, VARCHAR, and ARRAY<INT>.
+    TypeDescriptor dec128_desc = TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL128, 18, 2);
+    auto type_int_array = TypeDescriptor::from_logical_type(TYPE_ARRAY);
+    type_int_array.children.push_back(TYPE_INT_DESC);
+    std::vector<TypeDescriptor> type_descs{TYPE_INT_DESC, TYPE_VARCHAR_DESC, dec128_desc, type_int_array};
+
+    _compression_type = TCompressionType::SNAPPY;
+    _writer_options->column_ids = std::vector<FileColumnId>{
+            {.field_id = 1}, {.field_id = 2}, {.field_id = 3}, {.field_id = 4, .children = {{.field_id = 5}}}};
+
+    ASSIGN_OR_ASSERT_FAIL(auto writer, _create_writer(type_descs));
+
+    // Build 4 chunks totaling 5000 rows (1250 each):
+    // chunk 0: regular nullable columns
+    // chunk 1: non-nullable int column + ConstColumn varchar + regular decimal/array
+    // chunk 2: only_null() varchar + regular others
+    // chunk 3: regular nullable columns
+    constexpr size_t kRowsPerChunk = 1250;
+    constexpr size_t kNumChunks = 4;
+    constexpr size_t kTotalRows = kRowsPerChunk * kNumChunks;
+
+    std::vector<ChunkPtr> chunks;
+    chunks.reserve(kNumChunks);
+    for (size_t c = 0; c < kNumChunks; ++c) {
+        auto chunk = std::make_shared<Chunk>();
+
+        auto id_data = Int32Column::create();
+        auto id_nulls = NullColumn::create();
+        auto dec_data = Decimal128Column::create(18, 2);
+        auto dec_nulls = NullColumn::create();
+        auto arr_elems = NullableColumn::create(Int32Column::create(), NullColumn::create());
+        auto arr_offsets = UInt32Column::create();
+        arr_offsets->append(0);
+        auto arr_nulls = NullColumn::create();
+        uint32_t cur_off = 0;
+
+        for (size_t r = 0; r < kRowsPerChunk; ++r) {
+            int32_t key = static_cast<int32_t>((kNumChunks - 1 - c) * kRowsPerChunk + (kRowsPerChunk - 1 - r));
+            id_data->append(key);
+            id_nulls->append(c == 1 ? 0 : ((r % 17 == 0) ? 1 : 0));
+
+            dec_data->append(static_cast<int128_t>(key) * 100 + static_cast<int128_t>(c));
+            dec_nulls->append((r % 19 == 0) ? 1 : 0);
+
+            if (r % 11 == 0) {
+                arr_nulls->append(1);
+                arr_offsets->append(cur_off);
+            } else {
+                arr_nulls->append(0);
+                arr_elems->append_datum(Datum(key));
+                arr_elems->append_datum(Datum(key + 1));
+                cur_off += 2;
+                arr_offsets->append(cur_off);
+            }
+        }
+
+        if (c == 1) {
+            chunk->append_column(std::move(id_data), 0);
+        } else {
+            chunk->append_column(NullableColumn::create(std::move(id_data), std::move(id_nulls)), 0);
+        }
+
+        if (c == 1) {
+            auto const_inner = BinaryColumn::create();
+            const_inner->append(Slice("const_val"));
+            chunk->append_column(ConstColumn::create(std::move(const_inner), kRowsPerChunk), 1);
+        } else if (c == 2) {
+            chunk->append_column(ColumnHelper::create_const_null_column(kRowsPerChunk), 1);
+        } else {
+            auto str_data = BinaryColumn::create();
+            auto str_nulls = NullColumn::create();
+            for (size_t r = 0; r < kRowsPerChunk; ++r) {
+                if (r % 13 == 0) {
+                    str_data->append(Slice(""));
+                    str_nulls->append(1);
+                } else {
+                    str_data->append(Slice("v_" + std::to_string(c) + "_" + std::to_string(r)));
+                    str_nulls->append(0);
+                }
+            }
+            chunk->append_column(NullableColumn::create(std::move(str_data), std::move(str_nulls)), 1);
+        }
+
+        chunk->append_column(NullableColumn::create(std::move(dec_data), std::move(dec_nulls)), 2);
+        auto arr = ArrayColumn::create(std::move(arr_elems), std::move(arr_offsets));
+        chunk->append_column(NullableColumn::create(std::move(arr), std::move(arr_nulls)), 3);
+        chunks.push_back(std::move(chunk));
+    }
+
+    // Build an interleaved/reversed permutation covering all 5000 rows.
+    Permutation perm;
+    perm.reserve(kTotalRows);
+    for (size_t r = 0; r < kRowsPerChunk; ++r) {
+        for (int c = static_cast<int>(kNumChunks) - 1; c >= 0; --c) {
+            perm.emplace_back(static_cast<uint32_t>(c), static_cast<uint32_t>(kRowsPerChunk - 1 - r));
+        }
+    }
+
+    // Write as 2 row groups: RG0 has 4300 rows (forces 2 gather slices: 4096 + 204), RG1 has 700 rows.
+    constexpr size_t kRg0Rows = 4300;
+    const std::span<const PermutationItem> rg0_perm(perm.data(), kRg0Rows);
+    const std::span<const PermutationItem> rg1_perm(perm.data() + kRg0Rows, kTotalRows - kRg0Rows);
+    ASSERT_OK(writer->write_batch(chunks, rg0_perm));
+    ASSERT_OK(writer->write_batch(chunks, rg1_perm));
+
+    auto result = writer->close();
+    ASSERT_OK(result.io_status);
+    EXPECT_EQ(0, writer->get_allocated_bytes());
+    EXPECT_EQ(kTotalRows, result.file_statistics.record_count);
+    ASSERT_TRUE(result.file_statistics.split_offsets.has_value());
+    EXPECT_EQ(2, result.file_statistics.split_offsets->size());
+
+    // Build expected reference chunk by manually appending row-by-row according to perm.
+    auto expected = std::make_shared<Chunk>();
+    for (size_t i = 0; i < type_descs.size(); ++i) {
+        expected->append_column(ColumnHelper::create_column(type_descs[i], true), static_cast<SlotId>(i));
+    }
+    for (const auto& p : perm) {
+        const auto& src = chunks[p.chunk_index];
+        for (size_t i = 0; i < type_descs.size(); ++i) {
+            expected->get_column_raw_ptr_by_index(i)->append_datum(src->get_column_by_index(i)->get(p.index_in_chunk));
+        }
+    }
+
+    auto read_chunk = _read_all_rows(type_descs);
+    ASSERT_NE(read_chunk, nullptr);
+    ASSERT_EQ(kTotalRows, read_chunk->num_rows());
+    parquet::Utils::assert_equal_chunk(expected.get(), read_chunk.get());
+}
+
+TEST_F(ParquetFileWriterTest, TestWriteBatchByPermutationMultiLeafNestedTypes) {
+    auto type_int_map = TypeDescriptor::from_logical_type(TYPE_MAP);
+    type_int_map.children.push_back(TYPE_INT_DESC);
+    type_int_map.children.push_back(TYPE_INT_DESC);
+    std::vector<TypeDescriptor> type_descs{TYPE_INT_DESC, type_int_map};
+
+    ASSIGN_OR_ASSERT_FAIL(auto writer, _create_writer(type_descs));
+
+    auto make_chunk = [](int32_t k) {
+        auto c = std::make_shared<Chunk>();
+        auto id_col = ColumnTestHelper::build_nullable_column<int32_t>({k, k + 1}, {0, 0});
+        auto key_col = ColumnTestHelper::build_nullable_column<int32_t>({k, k + 10}, {0, 0});
+        auto val_col = ColumnTestHelper::build_nullable_column<int32_t>({k * 2, k * 3}, {0, 1});
+        auto offsets = ColumnTestHelper::build_column<uint32_t>({0, 1, 2});
+        auto map_col = MapColumn::create(std::move(key_col), std::move(val_col), std::move(offsets));
+        c->append_column(std::move(id_col), 0);
+        c->append_column(NullableColumn::create(std::move(map_col), ColumnTestHelper::build_column<uint8_t>({0, 0})),
+                         1);
+        return c;
+    };
+
+    std::vector<ChunkPtr> chunks{make_chunk(10), make_chunk(20), make_chunk(30)};
+    Permutation perm{{2, 1}, {0, 0}, {1, 1}, {2, 0}, {0, 1}, {1, 0}};
+    ASSERT_OK(writer->write_batch(chunks, perm));
+    auto result = writer->close();
+    ASSERT_OK(result.io_status);
+    EXPECT_EQ(6, result.file_statistics.record_count);
+
+    auto expected = std::make_shared<Chunk>();
+    expected->append_column(ColumnHelper::create_column(TYPE_INT_DESC, true), 0);
+    expected->append_column(ColumnHelper::create_column(type_int_map, true), 1);
+    for (const auto& p : perm) {
+        const auto& src = chunks[p.chunk_index];
+        expected->get_column_raw_ptr_by_index(0)->append_datum(src->get_column_by_index(0)->get(p.index_in_chunk));
+        expected->get_column_raw_ptr_by_index(1)->append_datum(src->get_column_by_index(1)->get(p.index_in_chunk));
+    }
+    auto read_chunk = _read_all_rows(type_descs);
+    ASSERT_NE(read_chunk, nullptr);
+    ASSERT_EQ(6, read_chunk->num_rows());
+    parquet::Utils::assert_equal_chunk(expected.get(), read_chunk.get());
+}
+
+TEST_F(ParquetFileWriterTest, TestWriteBatchByPermutationValidatesRequiredColumns) {
+    std::vector<TypeDescriptor> type_descs{TYPE_INT_DESC, TYPE_VARCHAR_DESC};
+    std::vector<bool> nullable{false, true};
+
+    ASSIGN_OR_ASSERT_FAIL(auto writer, _create_writer(type_descs, nullable));
+
+    auto c0 = std::make_shared<Chunk>();
+    c0->append_column(ColumnTestHelper::build_nullable_column<int32_t>({1, 2}, {0, 0}), 0);
+    auto s0 = BinaryColumn::create();
+    s0->append("a");
+    s0->append("b");
+    c0->append_column(NullableColumn::create(std::move(s0), ColumnTestHelper::build_column<uint8_t>({0, 0})), 1);
+
+    auto c1 = std::make_shared<Chunk>();
+    c1->append_column(ColumnTestHelper::build_nullable_column<int32_t>({3, 0}, {0, 1}), 0);
+    auto s1 = BinaryColumn::create();
+    s1->append("c");
+    s1->append("d");
+    c1->append_column(NullableColumn::create(std::move(s1), ColumnTestHelper::build_column<uint8_t>({0, 0})), 1);
+
+    std::vector<ChunkPtr> chunks{c0, c1};
+    // Permutation referencing the NULL row (1, 1) must fail cleanly before opening the row group.
+    Permutation bad_perm{{1, 0}, {1, 1}, {0, 0}};
+    Status st = writer->write_batch(chunks, bad_perm);
+    EXPECT_TRUE(st.is_data_quality_error()) << st;
+
+    // Permutation excluding the NULL row succeeds cleanly on the same writer.
+    Permutation good_perm{{1, 0}, {0, 1}, {0, 0}};
+    ASSERT_OK(writer->write_batch(chunks, good_perm));
+    auto result = writer->close();
+    ASSERT_OK(result.io_status);
+    EXPECT_EQ(3, result.file_statistics.record_count);
+}
+
+TEST_F(ParquetFileWriterTest, TestWriteBatchParallelColumnEncodeUnsorted) {
+    // >= 65536 rows and >= 4 single-leaf SlotRef columns triggers parallel buffered row-group encoding.
+    TypeDescriptor dec128_desc = TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL128, 18, 2);
+    std::vector<TypeDescriptor> type_descs{TYPE_INT_DESC, TYPE_BIGINT_DESC, TYPE_VARCHAR_DESC,
+                                           dec128_desc,   TYPE_DOUBLE_DESC, TYPE_DATE_DESC};
+
+    _compression_type = TCompressionType::SNAPPY;
+    _writer_options->column_ids = std::vector<FileColumnId>{{.field_id = 1}, {.field_id = 2}, {.field_id = 3},
+                                                            {.field_id = 4}, {.field_id = 5}, {.field_id = 6}};
+
+    ASSIGN_OR_ASSERT_FAIL(auto writer, _create_writer(type_descs));
+
+    std::unique_ptr<ThreadPool> pool;
+    ASSERT_OK(ThreadPoolBuilder("parquet_col_encode_ut").set_min_threads(2).set_max_threads(4).build(&pool));
+    writer->set_encode_thread_pool(pool.get(), 4);
+
+    constexpr size_t kNumChunks = 18;
+    constexpr size_t kRowsPerChunk = 4000;
+    constexpr size_t kTotalRows = kNumChunks * kRowsPerChunk;
+
+    std::vector<ChunkPtr> chunks;
+    chunks.reserve(kNumChunks);
+    auto expected = std::make_shared<Chunk>();
+    for (size_t i = 0; i < type_descs.size(); ++i) {
+        expected->append_column(ColumnHelper::create_column(type_descs[i], true), static_cast<SlotId>(i));
+    }
+
+    for (size_t c = 0; c < kNumChunks; ++c) {
+        auto chunk = std::make_shared<Chunk>();
+        auto c0_data = Int32Column::create();
+        auto c0_null = NullColumn::create();
+        auto c1_data = Int64Column::create();
+        auto c1_null = NullColumn::create();
+        auto c2_data = BinaryColumn::create();
+        auto c2_null = NullColumn::create();
+        auto c3_data = Decimal128Column::create(18, 2);
+        auto c3_null = NullColumn::create();
+        auto c4_data = DoubleColumn::create();
+        auto c4_null = NullColumn::create();
+        auto c5_data = DateColumn::create();
+        auto c5_null = NullColumn::create();
+
+        for (size_t r = 0; r < kRowsPerChunk; ++r) {
+            const int64_t g = static_cast<int64_t>(c * kRowsPerChunk + r);
+            c0_data->append(static_cast<int32_t>(g));
+            c0_null->append((g % 31 == 0) ? 1 : 0);
+
+            c1_data->append(g * 1000003LL);
+            c1_null->append(0);
+
+            if (g % 29 == 0) {
+                c2_data->append(Slice(""));
+                c2_null->append(1);
+            } else {
+                // High-cardinality string triggers dictionary fallback to PLAIN mid-rowgroup.
+                std::string s = "row_payload_" + std::to_string(g) + "_suffix_" + std::to_string(g % 997);
+                c2_data->append(Slice(s));
+                c2_null->append(0);
+            }
+
+            c3_data->append(static_cast<int128_t>(g) * 100 + 5);
+            c3_null->append((g % 37 == 0) ? 1 : 0);
+
+            c4_data->append(static_cast<double>(g) * 0.25);
+            c4_null->append(0);
+
+            c5_data->append(DateValue::create(2024, 1 + static_cast<int>(g % 12), 1 + static_cast<int>(g % 28)));
+            c5_null->append((g % 41 == 0) ? 1 : 0);
+        }
+
+        chunk->append_column(NullableColumn::create(std::move(c0_data), std::move(c0_null)), 0);
+        chunk->append_column(NullableColumn::create(std::move(c1_data), std::move(c1_null)), 1);
+        chunk->append_column(NullableColumn::create(std::move(c2_data), std::move(c2_null)), 2);
+        chunk->append_column(NullableColumn::create(std::move(c3_data), std::move(c3_null)), 3);
+        chunk->append_column(NullableColumn::create(std::move(c4_data), std::move(c4_null)), 4);
+        chunk->append_column(NullableColumn::create(std::move(c5_data), std::move(c5_null)), 5);
+        expected->append(*chunk);
+        chunks.push_back(std::move(chunk));
+    }
+
+    ASSERT_OK(writer->write_batch(chunks));
+    auto result = writer->close();
+    ASSERT_OK(result.io_status);
+    EXPECT_EQ(0, writer->get_allocated_bytes());
+    EXPECT_EQ(kTotalRows, result.file_statistics.record_count);
+    ASSERT_TRUE(result.file_statistics.column_statistics_by_id.has_value());
+    const auto& by_id = *result.file_statistics.column_statistics_by_id;
+    ASSERT_TRUE(by_id.at(1).null_count.has_value());
+    EXPECT_EQ((kTotalRows + 30) / 31, *by_id.at(1).null_count);
+    ASSERT_TRUE(by_id.at(2).null_count.has_value());
+    EXPECT_EQ(0, *by_id.at(2).null_count);
+
+    auto read_chunk = _read_all_rows(type_descs);
+    ASSERT_NE(read_chunk, nullptr);
+    ASSERT_EQ(kTotalRows, read_chunk->num_rows());
+    parquet::Utils::assert_equal_chunk(expected.get(), read_chunk.get());
+    pool->shutdown();
+}
+
+TEST_F(ParquetFileWriterTest, TestWriteBatchParallelColumnEncodeByPermutation) {
+    TypeDescriptor dec128_desc = TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL128, 18, 2);
+    auto type_int_array = TypeDescriptor::from_logical_type(TYPE_ARRAY);
+    type_int_array.children.push_back(TYPE_INT_DESC);
+    std::vector<TypeDescriptor> type_descs{TYPE_INT_DESC, TYPE_VARCHAR_DESC, dec128_desc, TYPE_BIGINT_DESC,
+                                           type_int_array};
+
+    _compression_type = TCompressionType::SNAPPY;
+    _writer_options->column_ids = std::vector<FileColumnId>{
+            {.field_id = 1},
+            {.field_id = 2},
+            {.field_id = 3},
+            {.field_id = 4},
+            {.field_id = 5, .children = {{.field_id = 6}}},
+    };
+
+    ASSIGN_OR_ASSERT_FAIL(auto writer, _create_writer(type_descs));
+
+    std::unique_ptr<ThreadPool> pool;
+    ASSERT_OK(ThreadPoolBuilder("parquet_perm_encode_ut").set_min_threads(2).set_max_threads(4).build(&pool));
+    writer->set_encode_thread_pool(pool.get(), 4);
+
+    constexpr size_t kNumChunks = 18;
+    constexpr size_t kRowsPerChunk = 4000;
+    constexpr size_t kTotalRows = kNumChunks * kRowsPerChunk;
+
+    std::vector<ChunkPtr> chunks;
+    chunks.reserve(kNumChunks);
+    for (size_t c = 0; c < kNumChunks; ++c) {
+        auto chunk = std::make_shared<Chunk>();
+        auto c0_data = Int32Column::create();
+        auto c0_null = NullColumn::create();
+        auto c2_data = Decimal128Column::create(18, 2);
+        auto c2_null = NullColumn::create();
+        auto c3_data = Int64Column::create();
+        auto arr_elems = NullableColumn::create(Int32Column::create(), NullColumn::create());
+        auto arr_offsets = UInt32Column::create();
+        arr_offsets->append(0);
+        auto arr_nulls = NullColumn::create();
+        uint32_t cur_off = 0;
+
+        for (size_t r = 0; r < kRowsPerChunk; ++r) {
+            const int32_t key = static_cast<int32_t>(c * kRowsPerChunk + r);
+            c0_data->append(key);
+            c0_null->append((r % 23 == 0) ? 1 : 0);
+            c2_data->append(static_cast<int128_t>(key) * 100);
+            c2_null->append((r % 29 == 0) ? 1 : 0);
+            c3_data->append(static_cast<int64_t>(key) * 7);
+            if (r % 17 == 0) {
+                arr_nulls->append(1);
+                arr_offsets->append(cur_off);
+            } else {
+                arr_nulls->append(0);
+                arr_elems->append_datum(Datum(key));
+                cur_off += 1;
+                arr_offsets->append(cur_off);
+            }
+        }
+
+        chunk->append_column(NullableColumn::create(std::move(c0_data), std::move(c0_null)), 0);
+        if (c == 1) {
+            auto const_inner = BinaryColumn::create();
+            const_inner->append(Slice("const_parallel"));
+            chunk->append_column(ConstColumn::create(std::move(const_inner), kRowsPerChunk), 1);
+        } else if (c == 2) {
+            chunk->append_column(ColumnHelper::create_const_null_column(kRowsPerChunk), 1);
+        } else {
+            auto c1_data = BinaryColumn::create();
+            auto c1_null = NullColumn::create();
+            for (size_t r = 0; r < kRowsPerChunk; ++r) {
+                if (r % 19 == 0) {
+                    c1_data->append(Slice(""));
+                    c1_null->append(1);
+                } else {
+                    c1_data->append(Slice("p_" + std::to_string(c) + "_" + std::to_string(r)));
+                    c1_null->append(0);
+                }
+            }
+            chunk->append_column(NullableColumn::create(std::move(c1_data), std::move(c1_null)), 1);
+        }
+        chunk->append_column(NullableColumn::create(std::move(c2_data), std::move(c2_null)), 2);
+        // Mix non-nullable c3 column directly to exercise nullability normalization on worker threads.
+        chunk->append_column(std::move(c3_data), 3);
+        auto arr = ArrayColumn::create(std::move(arr_elems), std::move(arr_offsets));
+        chunk->append_column(NullableColumn::create(std::move(arr), std::move(arr_nulls)), 4);
+        chunks.push_back(std::move(chunk));
+    }
+
+    // Interleaved reversed permutation across all 18 chunks.
+    Permutation perm;
+    perm.reserve(kTotalRows);
+    for (size_t r = 0; r < kRowsPerChunk; ++r) {
+        for (int c = static_cast<int>(kNumChunks) - 1; c >= 0; --c) {
+            perm.emplace_back(static_cast<uint32_t>(c), static_cast<uint32_t>(kRowsPerChunk - 1 - r));
+        }
+    }
+
+    ASSERT_OK(writer->write_batch(chunks, perm));
+    auto result = writer->close();
+    ASSERT_OK(result.io_status);
+    EXPECT_EQ(0, writer->get_allocated_bytes());
+    EXPECT_EQ(kTotalRows, result.file_statistics.record_count);
+
+    auto read_chunk = _read_all_rows(type_descs);
+    ASSERT_NE(read_chunk, nullptr);
+    ASSERT_EQ(kTotalRows, read_chunk->num_rows());
+
+    // Spot-check sampled rows across the entire 72,000-row output + check exact match of first/last 500 rows.
+    auto check_row = [&](size_t out_row) {
+        const auto p = perm[out_row];
+        const auto& src = chunks[p.chunk_index];
+        for (size_t col_i = 0; col_i < type_descs.size(); ++col_i) {
+            const auto& src_col = src->get_column_by_index(col_i);
+            std::string expected_str;
+            if (src_col->only_null()) {
+                expected_str = "NULL";
+            } else if (src_col->is_constant()) {
+                expected_str = down_cast<const ConstColumn*>(src_col.get())->data_column()->debug_item(0);
+            } else {
+                expected_str = src_col->debug_item(p.index_in_chunk);
+            }
+            EXPECT_EQ(expected_str, read_chunk->get_column_by_index(col_i)->debug_item(out_row))
+                    << "mismatch at out_row=" << out_row << ", col=" << col_i;
+        }
+    };
+    for (size_t i = 0; i < 500; ++i) {
+        check_row(i);
+        check_row(kTotalRows - 1 - i);
+    }
+    for (size_t i = 0; i < kTotalRows; i += 97) {
+        check_row(i);
+    }
+    pool->shutdown();
+}
+
+TEST_F(ParquetFileWriterTest, TestWriteBatchParallelColumnEncodeSaturatedPoolNoDeadlock) {
+    // Saturate a 2-thread pool with 4 concurrent flush tasks that each dispatch helper tasks
+    // onto the SAME pool. Cooperative cancellation must complete with zero deadlock.
+    std::vector<TypeDescriptor> type_descs{TYPE_INT_DESC, TYPE_BIGINT_DESC, TYPE_VARCHAR_DESC, TYPE_DOUBLE_DESC,
+                                           TYPE_INT_DESC};
+
+    std::unique_ptr<ThreadPool> pool;
+    ASSERT_OK(ThreadPoolBuilder("parquet_saturated_ut").set_min_threads(2).set_max_threads(2).build(&pool));
+
+    constexpr size_t kNumChunks = 17;
+    constexpr size_t kRowsPerChunk = 4000;
+    constexpr size_t kTotalRows = kNumChunks * kRowsPerChunk;
+
+    std::vector<ChunkPtr> chunks;
+    chunks.reserve(kNumChunks);
+    for (size_t c = 0; c < kNumChunks; ++c) {
+        auto chunk = std::make_shared<Chunk>();
+        auto c0 = Int32Column::create();
+        auto c1 = Int64Column::create();
+        auto c2 = BinaryColumn::create();
+        auto c3 = DoubleColumn::create();
+        auto c4 = Int32Column::create();
+        for (size_t r = 0; r < kRowsPerChunk; ++r) {
+            int32_t v = static_cast<int32_t>(c * kRowsPerChunk + r);
+            c0->append(v);
+            c1->append(static_cast<int64_t>(v) * 3);
+            c2->append(Slice("sat_" + std::to_string(v % 512)));
+            c3->append(static_cast<double>(v) * 0.5);
+            c4->append(-v);
+        }
+        chunk->append_column(std::move(c0), 0);
+        chunk->append_column(std::move(c1), 1);
+        chunk->append_column(std::move(c2), 2);
+        chunk->append_column(std::move(c3), 3);
+        chunk->append_column(std::move(c4), 4);
+        chunks.push_back(std::move(chunk));
+    }
+
+    constexpr int kNumTasks = 4;
+    std::vector<std::promise<Status>> results(kNumTasks);
+    std::vector<std::future<Status>> futures;
+    futures.reserve(kNumTasks);
+    for (int t = 0; t < kNumTasks; ++t) {
+        futures.push_back(results[t].get_future());
+        ASSERT_OK(pool->submit_func([&, t]() {
+            std::string path = "/parallel_sat_" + std::to_string(t) + ".parquet";
+            auto out_res = _fs.new_writable_file(path);
+            if (!out_res.ok()) {
+                results[t].set_value(out_res.status());
+                return;
+            }
+            auto out_stream = std::make_shared<parquet::ParquetOutputStream>(std::move(out_res.value()));
+            auto evals = ColumnSlotIdEvaluator::from_types(type_descs);
+            auto opts = std::make_shared<ParquetWriterOptions>();
+            ParquetFileWriter writer(path, out_stream, _make_type_names(type_descs), type_descs, std::move(evals),
+                                     TCompressionType::SNAPPY, opts, []() {});
+            Status st = writer.init();
+            if (!st.ok()) {
+                results[t].set_value(st);
+                return;
+            }
+            writer.set_encode_thread_pool(pool.get(), 4);
+            st = writer.write_batch(chunks);
+            if (!st.ok()) {
+                results[t].set_value(st);
+                return;
+            }
+            auto commit = writer.close();
+            if (!commit.io_status.ok()) {
+                results[t].set_value(commit.io_status);
+                return;
+            }
+            if (commit.file_statistics.record_count != static_cast<int64_t>(kTotalRows)) {
+                results[t].set_value(Status::InternalError("unexpected record count"));
+                return;
+            }
+            results[t].set_value(Status::OK());
+        }));
+    }
+
+    for (int t = 0; t < kNumTasks; ++t) {
+        ASSERT_EQ(std::future_status::ready, futures[t].wait_for(std::chrono::seconds(30)))
+                << "task " << t << " timed out (potential thread-pool deadlock)";
+        ASSERT_OK(futures[t].get());
+    }
+    pool->shutdown();
 }
 
 } // namespace starrocks::formats

@@ -354,6 +354,10 @@ StatusOr<std::unique_ptr<ConnectorSink>> IcebergDeleteSinkProvider::create_sink(
     // Create partition chunk writer factory
     std::unique_ptr<PartitionChunkWriterFactory> partition_chunk_writer_factory;
     auto* query_execution_services = runtime_state->query_execution_services();
+    ConnectorSinkMemTableExecutor* memtable_executor = nullptr;
+    if (query_execution_services != nullptr && query_execution_services->runtime != nullptr) {
+        memtable_executor = query_execution_services->runtime->connector_sink_memtable_executor;
+    }
 
     auto writer_ctx = std::make_shared<SpillPartitionChunkWriterContext>(SpillPartitionChunkWriterContext{
             {file_writer_factory, location_provider, ctx->max_file_size, ctx->partition_column_names.empty()},
@@ -363,6 +367,7 @@ StatusOr<std::unique_ptr<ConnectorSink>> IcebergDeleteSinkProvider::create_sink(
             delete_tuple_desc,
             column_evaluators,
             sort_ordering});
+    writer_ctx->memtable_executor = memtable_executor;
     partition_chunk_writer_factory = std::make_unique<SpillPartitionChunkWriterFactory>(writer_ctx);
 
     auto sink = std::make_unique<IcebergDeleteSink>(
