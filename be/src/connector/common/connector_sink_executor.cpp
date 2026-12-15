@@ -15,6 +15,7 @@
 #include "connector/common/connector_sink_executor.h"
 
 #include "column/chunk.h"
+#include "common/config_connector_sink_fwd.h"
 #include "common/config_lake_fwd.h"
 #include "common/config_storage_fwd.h"
 #include "common/status.h"
@@ -51,6 +52,29 @@ int ConnectorSinkSpillExecutor::calc_max_thread_num() {
     dir_count = std::max(1, dir_count);
     dir_count = std::min(8, dir_count);
     return dir_count * threads;
+}
+
+Status ConnectorSinkMemTableExecutor::init() {
+    return ThreadPoolBuilder(_executor_name)
+            .set_min_threads(0)
+            .set_max_threads(calc_max_thread_num())
+            .build(&_thread_pool);
+}
+
+int ConnectorSinkMemTableExecutor::calc_max_thread_num() {
+    if (config::connector_sink_memtable_flush_threads > 0) {
+        return config::connector_sink_memtable_flush_threads;
+    }
+    return std::max(1, CpuInfo::num_cores());
+}
+
+void MemTableFlushTask::run() {
+    if (_mem_tracker != nullptr) {
+        SCOPED_THREAD_LOCAL_MEM_TRACKER_SETTER(_mem_tracker);
+        _flush_func();
+    } else {
+        _flush_func();
+    }
 }
 
 void ChunkSpillTask::run() {

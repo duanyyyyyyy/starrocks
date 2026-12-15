@@ -52,8 +52,9 @@ template <class T>
 class ClientCache;
 
 namespace connector {
+class ConnectorSinkMemTableExecutor;
 class ConnectorSinkSpillExecutor;
-}
+} // namespace connector
 
 namespace pipeline {
 class DriverLimiter;
@@ -133,6 +134,7 @@ struct RuntimeServices {
     spill::GlobalSpillManager* global_spill_manager = nullptr;
     LoadSpillBlockMergeExecutor* load_spill_block_merge_executor = nullptr;
     connector::ConnectorSinkSpillExecutor* connector_sink_spill_executor = nullptr;
+    connector::ConnectorSinkMemTableExecutor* connector_sink_memtable_executor = nullptr;
     DiagnoseDaemon* diagnose_daemon = nullptr;
 };
 

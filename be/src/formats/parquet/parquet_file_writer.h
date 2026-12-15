@@ -141,9 +141,14 @@ public:
 
     Status write(Chunk* chunk) override;
 
+    bool supports_batch_write() const override { return true; }
+
+    Status write_batch(const std::vector<ChunkPtr>& chunks) override;
+
     FileCommitResult close() override;
 
 private:
+    void _ensure_chunk_writer();
     arrow::Result<std::shared_ptr<::parquet::schema::GroupNode>> _make_schema(
             const std::vector<std::string>& file_column_names, const std::vector<TypeDescriptor>& type_descs,
             const std::vector<FileColumnId>& file_column_ids, const std::vector<bool>& nullable);
@@ -168,6 +173,7 @@ private:
 
     std::shared_ptr<::parquet::ParquetFileWriter> _writer;
     std::shared_ptr<parquet::ChunkWriter> _rowgroup_writer;
+    bool _all_single_leaf_columns = false;
     const std::function<void()> _rollback_action;
 
     // Zeroes and clears the writer's copy of the key material (the DEK and the AAD prefix).
@@ -190,6 +196,10 @@ public:
     Status init() override;
 
     StatusOr<WriterAndStream> create(const std::string& path) const override;
+
+    int64_t preferred_memtable_bytes() const override {
+        return _parsed_options != nullptr ? _parsed_options->rowgroup_size : 0;
+    }
 
     // Set column-level dictionary encoding configuration
     // Must be called before init()

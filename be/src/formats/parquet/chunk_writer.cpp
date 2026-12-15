@@ -43,12 +43,43 @@ ChunkWriter::ChunkWriter(::parquet::RowGroupWriter* rg_writer, std::vector<TypeD
           _timezone(std::move(timezone)),
           _use_legacy_decimal_encoding(use_legacy_decimal_encoding),
           _use_int96_timestamp_encoding(use_int96_timestamp_encoding) {
-    int num_columns = rg_writer->num_columns();
-    _estimated_buffered_bytes.resize(num_columns);
-    std::fill(_estimated_buffered_bytes.begin(), _estimated_buffered_bytes.end(), 0);
+    int num_columns = rg_writer != nullptr ? rg_writer->num_columns() : 0;
+    _estimated_buffered_bytes.resize(num_columns, 0);
 }
 
 ChunkWriter::~ChunkWriter() = default;
+
+void ChunkWriter::reset(::parquet::RowGroupWriter* rg_writer) {
+    _rg_writer = rg_writer;
+    if (rg_writer != nullptr) {
+        _estimated_buffered_bytes.assign(rg_writer->num_columns(), 0);
+    } else {
+        _estimated_buffered_bytes.clear();
+    }
+}
+
+Status ChunkWriter::validate_required_columns(const std::vector<ChunkPtr>& chunks) {
+    RETURN_IF_ERROR(_ensure_initialized());
+    if (!_has_required_fields) {
+        return Status::OK();
+    }
+    for (size_t i = 0; i < _type_descs.size(); ++i) {
+        const auto& field = _schema->field(static_cast<int>(i));
+        if (!field->is_required()) {
+            continue;
+        }
+        for (const auto& chunk : chunks) {
+            if (chunk == nullptr || chunk->num_rows() == 0) {
+                continue;
+            }
+            ASSIGN_OR_RETURN(ColumnPtr col, _eval_func(chunk.get(), i));
+            if (col->has_null()) {
+                return Status::DataQualityError(fmt::format("NULL value in non-nullable column '{}'", field->name()));
+            }
+        }
+    }
+    return Status::OK();
+}
 
 Status ChunkWriter::_ensure_initialized() {
     if (LIKELY(_initialized)) {
@@ -121,6 +152,42 @@ Status ChunkWriter::write(Chunk* chunk) {
         RETURN_IF_ERROR(_level_builders[i]->write(ctx, col, write_leaf_column));
     }
 
+    return Status::OK();
+}
+
+Status ChunkWriter::write_columns(const std::vector<ChunkPtr>& chunks, bool all_single_leaf_columns) {
+    RETURN_IF_ERROR(_ensure_initialized());
+    DCHECK(_rg_writer != nullptr);
+
+    if (all_single_leaf_columns) {
+        for (size_t i = 0; i < _type_descs.size(); ++i) {
+            auto* col_writer = _rg_writer->NextColumn();
+            ColumnChunkWriter leaf_writer(col_writer);
+            auto write_leaf_column = [&leaf_writer](const LevelBuilderResult& result) { leaf_writer.write(result); };
+            for (const auto& chunk : chunks) {
+                if (chunk == nullptr || chunk->num_rows() == 0) {
+                    continue;
+                }
+                ASSIGN_OR_RETURN(ColumnPtr col, _eval_func(chunk.get(), i));
+                LevelBuilderContext ctx(chunk->num_rows());
+                RETURN_IF_ERROR(_level_builders[i]->write(ctx, col, write_leaf_column));
+            }
+        }
+        return Status::OK();
+    }
+
+    DCHECK_EQ(chunks.size(), 1);
+    const auto& chunk = chunks[0];
+    if (chunk != nullptr && chunk->num_rows() > 0) {
+        LevelBuilderContext ctx(chunk->num_rows());
+        auto write_leaf_column = [this](const LevelBuilderResult& result) {
+            ColumnChunkWriter(_rg_writer->NextColumn()).write(result);
+        };
+        for (size_t i = 0; i < _type_descs.size(); ++i) {
+            ASSIGN_OR_RETURN(ColumnPtr col, _eval_func(chunk.get(), i));
+            RETURN_IF_ERROR(_level_builders[i]->write(ctx, col, write_leaf_column));
+        }
+    }
     return Status::OK();
 }
 

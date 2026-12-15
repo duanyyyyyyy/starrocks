@@ -43,7 +43,7 @@ FileChunkSink::FileChunkSink(std::vector<std::string> partition_columns,
 FileChunkSinkProvider::FileChunkSinkProvider(std::shared_ptr<FileChunkSinkContext> ctx) : _ctx(std::move(ctx)) {}
 
 void FileChunkSink::callback_on_commit(const CommitResult& result) {
-    _rollback_actions.push_back(result.file_result.rollback_action);
+    push_rollback_action(result.file_result.rollback_action);
     if (result.file_result.io_status.ok()) {
         _state->update_num_rows_load_sink(result.file_result.file_statistics.record_count);
         COUNTER_UPDATE(_sink_profile->write_file_counter, 1);
@@ -102,9 +102,13 @@ StatusOr<std::unique_ptr<ConnectorSink>> FileChunkSinkProvider::create_sink(int3
     }
 
     std::unique_ptr<PartitionChunkWriterFactory> partition_chunk_writer_factory;
+    auto* query_execution_services = runtime_state->query_execution_services();
+    ConnectorSinkMemTableExecutor* memtable_executor = nullptr;
+    if (query_execution_services != nullptr && query_execution_services->runtime != nullptr) {
+        memtable_executor = query_execution_services->runtime->connector_sink_memtable_executor;
+    }
     // Disable the load spill for file sink temperarily
     if (/* config::enable_connector_sink_spill */ false) {
-        auto* query_execution_services = runtime_state->query_execution_services();
         auto partition_chunk_writer_ctx =
                 std::make_shared<SpillPartitionChunkWriterContext>(SpillPartitionChunkWriterContext{
                         {file_writer_factory, location_provider, ctx->max_file_size, partition_columns.empty()},
@@ -113,11 +117,14 @@ StatusOr<std::unique_ptr<ConnectorSink>> FileChunkSinkProvider::create_sink(int3
                         query_execution_services->runtime->connector_sink_spill_executor,
                         nullptr,
                         nullptr});
+        partition_chunk_writer_ctx->memtable_executor = memtable_executor;
         partition_chunk_writer_factory = std::make_unique<SpillPartitionChunkWriterFactory>(partition_chunk_writer_ctx);
     } else {
         auto partition_chunk_writer_ctx =
                 std::make_shared<BufferPartitionChunkWriterContext>(BufferPartitionChunkWriterContext{
-                        {file_writer_factory, location_provider, ctx->max_file_size, partition_columns.empty()}});
+                        {file_writer_factory, location_provider, ctx->max_file_size, partition_columns.empty()},
+                        runtime_state,
+                        memtable_executor});
         partition_chunk_writer_factory =
                 std::make_unique<BufferPartitionChunkWriterFactory>(partition_chunk_writer_ctx);
     }

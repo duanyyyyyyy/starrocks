@@ -18,6 +18,7 @@ ADD_BE_LIB(ConnectorCommon
         common/connector_sink_commit.cpp
         common/connector_sink_executor.cpp
         common/hive_partition_utils.cpp
+        common/memtable_partition_chunk_writer.cpp
         common/partition_chunk_writer.cpp
         common/partition_chunk_writer_memory_manager.cpp
         common/partitioned_connector_chunk_sink.cpp

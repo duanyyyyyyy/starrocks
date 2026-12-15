@@ -36,6 +36,7 @@
 #include <utility>
 
 #include "base/failpoint/fail_point.h"
+#include "column/chunk.h"
 #include "column/column_helper.h"
 #include "common/http/content_type.h"
 #include "common/thread/priority_thread_pool.hpp"
@@ -87,6 +88,18 @@ Status check_data_page_version(::parquet::ParquetDataPageVersion version, const 
     return Status::OK();
 }
 
+int count_leaf_columns(const ::parquet::schema::NodePtr& node) {
+    if (node->is_primitive()) {
+        return 1;
+    }
+    const auto& group = static_cast<const ::parquet::schema::GroupNode&>(*node);
+    int leaves = 0;
+    for (int i = 0; i < group.field_count(); ++i) {
+        leaves += count_leaf_columns(group.field(i));
+    }
+    return leaves;
+}
+
 } // namespace
 
 DEFINE_FAIL_POINT(parquet_writer_close_failed);
@@ -113,11 +126,18 @@ StatusOr<::parquet::ParquetCipher::type> parquet_cipher_from_name(const std::str
 }
 } // namespace
 
-Status ParquetFileWriter::write(Chunk* chunk) {
+void ParquetFileWriter::_ensure_chunk_writer() {
     if (_rowgroup_writer == nullptr) {
         _rowgroup_writer = std::make_unique<parquet::ChunkWriter>(
-                _writer->AppendBufferedRowGroup(), _type_descs, _schema, _eval_func, _writer_options->time_zone,
+                nullptr, _type_descs, _schema, _eval_func, _writer_options->time_zone,
                 _writer_options->use_legacy_decimal_encoding, _writer_options->use_int96_timestamp_encoding);
+    }
+}
+
+Status ParquetFileWriter::write(Chunk* chunk) {
+    _ensure_chunk_writer();
+    if (!_rowgroup_writer->has_active_row_group()) {
+        _rowgroup_writer->reset(_writer->AppendBufferedRowGroup());
     }
 
     RETURN_IF_ERROR(_rowgroup_writer->write(chunk));
@@ -128,6 +148,67 @@ Status ParquetFileWriter::write(Chunk* chunk) {
     }
 
     return Status::OK();
+}
+
+Status ParquetFileWriter::write_batch(const std::vector<ChunkPtr>& chunks) {
+    if (_rowgroup_writer != nullptr && _rowgroup_writer->has_active_row_group()) {
+        RETURN_IF_ERROR(_flush_row_group());
+    }
+
+    std::vector<ChunkPtr> non_empty_chunks;
+    non_empty_chunks.reserve(chunks.size());
+    for (const auto& chunk : chunks) {
+        if (chunk != nullptr && chunk->num_rows() > 0) {
+            non_empty_chunks.push_back(chunk);
+        }
+    }
+    if (non_empty_chunks.empty()) {
+        return Status::OK();
+    }
+
+    _ensure_chunk_writer();
+    RETURN_IF_ERROR(_rowgroup_writer->validate_required_columns(non_empty_chunks));
+
+    if (_all_single_leaf_columns || non_empty_chunks.size() == 1) {
+        try {
+            _rowgroup_writer->reset(_writer->AppendRowGroup());
+            Status st = _rowgroup_writer->write_columns(non_empty_chunks, _all_single_leaf_columns);
+            if (!st.ok()) {
+                _rowgroup_writer->reset(nullptr);
+                return st;
+            }
+            _rowgroup_writer->close();
+            FAIL_POINT_TRIGGER_EXECUTE(parquet_writer_rowgroup_write_failed, {
+                throw ::parquet::ParquetException("Parquet row group writer throws exception by fail point");
+            });
+        } catch (const std::exception& e) {
+            _rowgroup_writer->reset(nullptr);
+            Status exception = Status::IOError(fmt::format("{}: {}", "write rowgroup error", e.what()));
+            LOG(WARNING) << exception;
+            return exception;
+        }
+        _rowgroup_writer->reset(nullptr);
+        return Status::OK();
+    }
+
+    // Multi-leaf nested columns (STRUCT/MAP/VARIANT) across multiple chunks fall back to a
+    // buffered row group and still flush immediately as one row group.
+    try {
+        _rowgroup_writer->reset(_writer->AppendBufferedRowGroup());
+        for (const auto& chunk : non_empty_chunks) {
+            Status st = _rowgroup_writer->write(chunk.get());
+            if (!st.ok()) {
+                _rowgroup_writer->reset(nullptr);
+                return st;
+            }
+        }
+    } catch (const std::exception& e) {
+        _rowgroup_writer->reset(nullptr);
+        Status exception = Status::IOError(fmt::format("{}: {}", "write rowgroup error", e.what()));
+        LOG(WARNING) << exception;
+        return exception;
+    }
+    return _flush_row_group();
 }
 
 FileCommitResult ParquetFileWriter::close() {
@@ -189,19 +270,20 @@ int64_t ParquetFileWriter::get_flush_batch_size() {
 }
 
 Status ParquetFileWriter::_flush_row_group() {
-    DCHECK(_rowgroup_writer != nullptr);
+    DCHECK(_rowgroup_writer != nullptr && _rowgroup_writer->has_active_row_group());
     try {
         _rowgroup_writer->close();
         FAIL_POINT_TRIGGER_EXECUTE(parquet_writer_rowgroup_write_failed, {
             throw ::parquet::ParquetException("Parquet row group writer throws exception by fail point");
         });
     } catch (const std::exception& e) {
+        _rowgroup_writer->reset(nullptr);
         Status exception = Status::IOError(fmt::format("{}: {}", "flush rowgroup error", e.what()));
         LOG(WARNING) << exception;
         return exception;
     }
 
-    _rowgroup_writer = nullptr;
+    _rowgroup_writer->reset(nullptr);
     return Status::OK();
 }
 
@@ -470,6 +552,14 @@ Status ParquetFileWriter::init() {
         builder.encryption(encryption_properties);
     }
     _properties = builder.build();
+
+    _all_single_leaf_columns = true;
+    for (int i = 0; i < _schema->field_count(); ++i) {
+        if (count_leaf_columns(_schema->field(i)) != 1) {
+            _all_single_leaf_columns = false;
+            break;
+        }
+    }
 
     _writer = ::parquet::ParquetFileWriter::Open(_output_stream, _schema, _properties);
     return Status::OK();

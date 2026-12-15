@@ -2282,4 +2282,189 @@ TEST_F(ParquetFileWriterTest, TestGetAllocatedBytesBoundedAcrossFlushedRowGroups
     EXPECT_EQ(0, writer->get_allocated_bytes());
 }
 
+TEST_F(ParquetFileWriterTest, TestWriteBatchColumnAtATimeMatchesRoundTripAndStats) {
+    auto type_int_array = TypeDescriptor::from_logical_type(TYPE_ARRAY);
+    type_int_array.children.push_back(TYPE_INT_DESC);
+    std::vector<TypeDescriptor> type_descs{TYPE_INT_DESC, TYPE_BIGINT_DESC, TYPE_VARCHAR_DESC, type_int_array};
+
+    _compression_type = TCompressionType::SNAPPY;
+    _writer_options->column_ids = std::vector<FileColumnId>{
+            {.field_id = 1}, {.field_id = 2}, {.field_id = 3}, {.field_id = 4, .children = {{.field_id = 5}}}};
+
+    ASSIGN_OR_ASSERT_FAIL(auto writer, _create_writer(type_descs));
+    EXPECT_TRUE(writer->supports_batch_write());
+
+    auto make_chunk = [](int32_t base) {
+        auto c = std::make_shared<Chunk>();
+        auto c0 = ColumnTestHelper::build_nullable_column<int32_t>({base, base + 1, base + 2}, {0, 1, 0});
+        auto c1 = ColumnTestHelper::build_nullable_column<int64_t>({base * 10L, base * 10L + 1, base * 10L + 2},
+                                                                   {0, 0, 1});
+        auto c2_data = BinaryColumn::create();
+        c2_data->append("s_" + std::to_string(base));
+        c2_data->append("");
+        c2_data->append("s_" + std::to_string(base + 2));
+        auto c2 = NullableColumn::create(std::move(c2_data), ColumnTestHelper::build_column<uint8_t>({0, 1, 0}));
+
+        auto elem = ColumnTestHelper::build_nullable_column<int32_t>({base, base + 100}, {0, 0});
+        auto offsets = ColumnTestHelper::build_column<uint32_t>({0, 1, 1, 2});
+        auto arr = ArrayColumn::create(std::move(elem), std::move(offsets));
+        auto c3 = NullableColumn::create(std::move(arr), ColumnTestHelper::build_column<uint8_t>({0, 1, 0}));
+
+        c->append_column(std::move(c0), 0);
+        c->append_column(std::move(c1), 1);
+        c->append_column(std::move(c2), 2);
+        c->append_column(std::move(c3), 3);
+        return c;
+    };
+
+    auto c0 = make_chunk(10);
+    auto c1 = make_chunk(20);
+    auto c2 = make_chunk(30);
+    auto empty_chunk = std::make_shared<Chunk>();
+
+    // Write 2 batches (producing 2 Parquet row groups via AppendRowGroup + NextColumn).
+    ASSERT_OK(writer->write_batch({c0, empty_chunk, c1}));
+    ASSERT_OK(writer->write_batch({c2}));
+    // Empty batch should be a no-op (no empty row group).
+    ASSERT_OK(writer->write_batch({empty_chunk}));
+
+    auto result = writer->close();
+    ASSERT_OK(result.io_status);
+    EXPECT_EQ(0, writer->get_allocated_bytes());
+    EXPECT_EQ(9, result.file_statistics.record_count);
+    ASSERT_TRUE(result.file_statistics.split_offsets.has_value());
+    EXPECT_EQ(2, result.file_statistics.split_offsets->size());
+    ASSERT_TRUE(result.file_statistics.null_value_counts.has_value());
+    EXPECT_EQ(3, result.file_statistics.null_value_counts->at(1));
+    EXPECT_EQ(3, result.file_statistics.null_value_counts->at(2));
+    ASSERT_TRUE(result.file_statistics.lower_bounds.has_value());
+    ASSERT_TRUE(result.file_statistics.upper_bounds.has_value());
+    int32_t min_id = 0;
+    int32_t max_id = 0;
+    memcpy(&min_id, result.file_statistics.lower_bounds->at(1).data(), sizeof(int32_t));
+    memcpy(&max_id, result.file_statistics.upper_bounds->at(1).data(), sizeof(int32_t));
+    EXPECT_EQ(10, min_id);
+    EXPECT_EQ(32, max_id);
+
+    auto expected = c0->clone_empty();
+    expected->append(*c0);
+    expected->append(*c1);
+    expected->append(*c2);
+    auto read_chunk = _read_all_rows(type_descs);
+    ASSERT_NE(read_chunk, nullptr);
+    ASSERT_EQ(9, read_chunk->num_rows());
+    parquet::Utils::assert_equal_chunk(expected.get(), read_chunk.get());
+}
+
+TEST_F(ParquetFileWriterTest, TestWriteBatchMultiLeafNestedTypes) {
+    auto type_int_map = TypeDescriptor::from_logical_type(TYPE_MAP);
+    type_int_map.children.push_back(TYPE_INT_DESC);
+    type_int_map.children.push_back(TYPE_INT_DESC);
+    std::vector<TypeDescriptor> type_descs{TYPE_INT_DESC, type_int_map};
+
+    ASSIGN_OR_ASSERT_FAIL(auto writer, _create_writer(type_descs));
+
+    auto make_chunk = [](int32_t k) {
+        auto c = std::make_shared<Chunk>();
+        auto id_col = ColumnTestHelper::build_nullable_column<int32_t>({k, k + 1}, {0, 0});
+        auto key_col = ColumnTestHelper::build_nullable_column<int32_t>({k, k + 10}, {0, 0});
+        auto val_col = ColumnTestHelper::build_nullable_column<int32_t>({k * 2, k * 3}, {0, 1});
+        auto offsets = ColumnTestHelper::build_column<uint32_t>({0, 1, 2});
+        auto map_col = MapColumn::create(std::move(key_col), std::move(val_col), std::move(offsets));
+        c->append_column(std::move(id_col), 0);
+        c->append_column(NullableColumn::create(std::move(map_col), ColumnTestHelper::build_column<uint8_t>({0, 0})),
+                         1);
+        return c;
+    };
+
+    auto c0 = make_chunk(1);
+    auto c1 = make_chunk(5);
+    auto c2 = make_chunk(9);
+
+    // Multi-chunk multi-leaf batch (buffered fallback) + single-chunk multi-leaf batch (sequential path).
+    ASSERT_OK(writer->write_batch({c0, c1}));
+    ASSERT_OK(writer->write_batch({c2}));
+    auto result = writer->close();
+    ASSERT_OK(result.io_status);
+    EXPECT_EQ(6, result.file_statistics.record_count);
+
+    auto expected = c0->clone_empty();
+    expected->append(*c0);
+    expected->append(*c1);
+    expected->append(*c2);
+    auto read_chunk = _read_all_rows(type_descs);
+    ASSERT_NE(read_chunk, nullptr);
+    ASSERT_EQ(6, read_chunk->num_rows());
+    parquet::Utils::assert_equal_chunk(expected.get(), read_chunk.get());
+}
+
+TEST_F(ParquetFileWriterTest, TestWriteBatchValidatesRequiredColumnsBeforeOpeningRowGroup) {
+    std::vector<TypeDescriptor> type_descs{TYPE_INT_DESC, TYPE_VARCHAR_DESC};
+    std::vector<bool> nullable{false, true};
+
+    ASSIGN_OR_ASSERT_FAIL(auto writer, _create_writer(type_descs, nullable));
+
+    auto good_chunk = std::make_shared<Chunk>();
+    good_chunk->append_column(ColumnTestHelper::build_nullable_column<int32_t>({1, 2}, {0, 0}), 0);
+    auto s1 = BinaryColumn::create();
+    s1->append("a");
+    s1->append("b");
+    good_chunk->append_column(NullableColumn::create(std::move(s1), ColumnTestHelper::build_column<uint8_t>({0, 0})),
+                              1);
+
+    auto bad_chunk = std::make_shared<Chunk>();
+    bad_chunk->append_column(ColumnTestHelper::build_nullable_column<int32_t>({3, 0}, {0, 1}), 0);
+    auto s2 = BinaryColumn::create();
+    s2->append("c");
+    s2->append("d");
+    bad_chunk->append_column(NullableColumn::create(std::move(s2), ColumnTestHelper::build_column<uint8_t>({0, 0})), 1);
+
+    // Chunk 2 violates non-nullable column 0: must fail cleanly before opening the row group.
+    Status st = writer->write_batch({good_chunk, bad_chunk});
+    EXPECT_TRUE(st.is_data_quality_error()) << st;
+
+    // Writer remains clean and can still write a valid batch and close.
+    ASSERT_OK(writer->write_batch({good_chunk}));
+    auto result = writer->close();
+    ASSERT_OK(result.io_status);
+    EXPECT_EQ(2, result.file_statistics.record_count);
+}
+
+TEST_F(ParquetFileWriterTest, TestWriteBatchWithModularEncryption) {
+    std::vector<TypeDescriptor> type_descs{TYPE_INT_DESC, TYPE_VARCHAR_DESC};
+    _writer_options->encryption_enabled = true;
+    _writer_options->encryption_algorithm = "AES_GCM_V1";
+    _writer_options->encryption_dek_length = 16;
+
+    ASSIGN_OR_ASSERT_FAIL(auto writer, _create_writer(type_descs));
+
+    auto make_chunk = [](int32_t start, const std::string& tag) {
+        auto c = std::make_shared<Chunk>();
+        c->append_column(ColumnTestHelper::build_nullable_column<int32_t>({start, start + 1}, {0, 0}), 0);
+        auto s = BinaryColumn::create();
+        s->append(tag + "_0");
+        s->append(tag + "_1");
+        c->append_column(NullableColumn::create(std::move(s), ColumnTestHelper::build_column<uint8_t>({0, 0})), 1);
+        return c;
+    };
+
+    auto c0 = make_chunk(100, "pme_a");
+    auto c1 = make_chunk(200, "pme_b");
+    ASSERT_OK(writer->write_batch({c0, c1}));
+    auto result = writer->close();
+    ASSERT_OK(result.io_status);
+    EXPECT_EQ(4, result.file_statistics.record_count);
+    ASSERT_EQ(16, result.encryption_dek.size());
+    ASSERT_EQ(16, result.encryption_aad_prefix.size());
+
+    _read_dek = result.encryption_dek;
+    _read_aad_prefix = result.encryption_aad_prefix;
+    auto expected = c0->clone_empty();
+    expected->append(*c0);
+    expected->append(*c1);
+    auto read_chunk = _read_chunk(type_descs);
+    ASSERT_NE(read_chunk, nullptr);
+    parquet::Utils::assert_equal_chunk(expected.get(), read_chunk.get());
+}
+
 } // namespace starrocks::formats

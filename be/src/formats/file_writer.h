@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "column/vectorized_fwd.h"
 #include "common/status.h"
@@ -39,6 +40,15 @@ public:
     virtual int64_t get_allocated_bytes() = 0;
     virtual int64_t get_flush_batch_size() = 0;
     virtual Status write(Chunk* chunk) = 0;
+    virtual bool supports_batch_write() const { return false; }
+    virtual Status write_batch(const std::vector<ChunkPtr>& chunks) {
+        for (const auto& chunk : chunks) {
+            if (chunk != nullptr) {
+                RETURN_IF_ERROR(write(chunk.get()));
+            }
+        }
+        return Status::OK();
+    }
     virtual FileCommitResult close() = 0;
 };
 
@@ -54,6 +64,10 @@ public:
     virtual Status init() = 0;
 
     virtual StatusOr<WriterAndStream> create(const std::string& path) const = 0;
+
+    // Preferred uncompressed MemTable batch size before flushing via FileWriter::write_batch().
+    // Returns 0 when the format does not benefit from MemTable batching (e.g., ORC/CSV).
+    virtual int64_t preferred_memtable_bytes() const { return 0; }
 
     // Whether create() truncates a file that already exists at the path. By default the path must not have a file
     // yet, which file systems that can tell, such as HDFS and local disks, enforce with an AlreadyExist error.
