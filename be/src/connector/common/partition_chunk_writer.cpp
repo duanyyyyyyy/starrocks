@@ -17,6 +17,7 @@
 #include <algorithm>
 
 #include "base/failpoint/fail_point.h"
+#include "base/utility/defer_op.h"
 #include "column/chunk.h"
 #include "formats/file_writer.h"
 #include "formats/io/async_flush_stream_poller.h"
@@ -42,17 +43,35 @@ Status PartitionChunkWriter::create_file_writer_if_needed() {
     if (!_file_writer) {
         std::string path = _is_default_partition ? _location_provider->get() : _location_provider->get(_partition);
         ASSIGN_OR_RETURN(auto new_writer_and_stream, _file_writer_factory->create(path));
-        _file_writer = std::move(new_writer_and_stream.writer);
-        _out_stream = std::move(new_writer_and_stream.stream);
-        RETURN_IF_ERROR(_file_writer->init());
+        // Declare out_stream before file_writer so any early return or thrown exception destroys
+        // file_writer before out_stream (file_writer may hold a raw pointer to out_stream).
+        std::shared_ptr<formats::AsyncFlushOutputStream> out_stream = std::move(new_writer_and_stream.stream);
+        std::shared_ptr<formats::FileWriter> file_writer = std::move(new_writer_and_stream.writer);
+        if (file_writer == nullptr) {
+            return Status::InternalError("FileWriterFactory returned null file writer");
+        }
 
         FAIL_POINT_TRIGGER_EXECUTE(parquet_chunk_writer_init_failed,
                                    { return Status::InternalError("Create file writer failed due to fail point"); });
+
+        Status st = file_writer->init();
+        if (!st.ok()) {
+            // Clean up without calling close() on an uninitialized FileWriter or leaving a
+            // half-initialized _file_writer / unregistered _out_stream on this writer.
+            file_writer.reset();
+            out_stream.reset();
+            return st;
+        }
+
+        if (_io_poller != nullptr) {
+            _io_poller->enqueue(out_stream);
+        }
+        _out_stream = std::move(out_stream);
+        _file_writer = std::move(file_writer);
         {
             std::lock_guard<std::mutex> l(_status_mutex);
-            _current_filename = path;
+            _current_filename = std::move(path);
         }
-        _io_poller->enqueue(_out_stream);
     }
     return Status::OK();
 }
@@ -87,18 +106,20 @@ void PartitionChunkWriter::record_error(const Status& st) {
 Status PartitionChunkWriter::abort(const Status& cause) {
     record_error(cause);
     if (_file_writer) {
+        // Guarantee _file_writer is destroyed before _out_stream and members are cleared
+        // even if close() or _commit_callback throws.
+        DeferOp clear_writer([this]() {
+            _file_writer = nullptr;
+            _out_stream = nullptr;
+            std::lock_guard<std::mutex> l(_status_mutex);
+            _current_filename.clear();
+        });
         auto file_result = _file_writer->close();
         file_result.io_status.update(status());
         CommitResult result{.file_result = std::move(file_result)};
         result.set_partition_null_fingerprint(_commit_extra_data);
         if (_commit_callback) {
             _commit_callback(result);
-        }
-        _file_writer = nullptr;
-        _out_stream = nullptr;
-        {
-            std::lock_guard<std::mutex> l(_status_mutex);
-            _current_filename.clear();
         }
     }
     return status();
@@ -109,24 +130,25 @@ Status PartitionChunkWriter::commit_file() {
         return status();
     }
     SCOPED_TIMER(_sink_profile ? _sink_profile->commit_file_timer : nullptr);
+    int64_t file_size = 0;
+    DeferOp clear_writer([this, &file_size]() {
+        _file_writer = nullptr;
+        VLOG(3) << "commit to remote file, filename: " << (_out_stream ? _out_stream->filename() : _partition)
+                << ", size: " << file_size;
+        _out_stream = nullptr;
+        std::lock_guard<std::mutex> l(_status_mutex);
+        _current_filename.clear();
+    });
     auto file_result = _file_writer->close();
     if (Status sticky = status(); !sticky.ok()) {
         file_result.io_status.update(sticky);
     }
     const auto io_status = file_result.io_status;
-    const auto file_size = file_result.file_statistics.file_size;
+    file_size = file_result.file_statistics.file_size;
     CommitResult result{.file_result = std::move(file_result)};
     result.set_partition_null_fingerprint(_commit_extra_data);
     if (_commit_callback) {
         _commit_callback(result);
-    }
-    _file_writer = nullptr;
-    VLOG(3) << "commit to remote file, filename: " << (_out_stream ? _out_stream->filename() : _partition)
-            << ", size: " << file_size;
-    _out_stream = nullptr;
-    {
-        std::lock_guard<std::mutex> l(_status_mutex);
-        _current_filename.clear();
     }
     return io_status;
 }

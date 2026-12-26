@@ -85,16 +85,20 @@ protected:
 
 class MemTableFlushTask final : public Runnable {
 public:
-    MemTableFlushTask(std::function<void()> flush_func, MemTracker* mem_tracker)
-            : _flush_func(std::move(flush_func)), _mem_tracker(mem_tracker) {}
+    MemTableFlushTask(std::function<void()> flush_func, MemTracker* mem_tracker,
+                      std::function<void()> cancel_func = nullptr)
+            : _flush_func(std::move(flush_func)), _mem_tracker(mem_tracker), _cancel_func(std::move(cancel_func)) {}
 
     ~MemTableFlushTask() override = default;
 
     void run() override;
 
+    void cancel() override;
+
 private:
     std::function<void()> _flush_func;
     MemTracker* _mem_tracker;
+    std::function<void()> _cancel_func;
 };
 
 class ChunkSpillTask final : public Runnable {

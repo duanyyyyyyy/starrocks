@@ -21,6 +21,8 @@
 #include <future>
 #include <limits>
 #include <set>
+#include <stdexcept>
+#include <thread>
 
 #include "base/concurrency/await.h"
 #include "base/testutil/assert.h"
@@ -2667,6 +2669,776 @@ TEST_F(PartitionChunkWriterTest, spill_writer_sorted_uses_memtable_fused_sort_an
     ASSERT_EQ(2, committed_files_rows.size());
     EXPECT_EQ((std::vector<int32_t>{10, 20, 30, 40}), committed_files_rows[0]);
     EXPECT_EQ((std::vector<int32_t>{50, 60, 80, 90}), committed_files_rows[1]);
+}
+
+TEST_F(PartitionChunkWriterTest, memtable_writer_lazy_open_init_failure_skips_close_and_aborts_cleanly) {
+    std::string fs_base_path = "base_path_p1_1";
+    std::filesystem::create_directories(fs_base_path + "/c1");
+    DeferOp cleanup([&]() { std::filesystem::remove_all(fs_base_path); });
+
+    ConnectorSinkMemTableExecutor memtable_executor;
+    ASSERT_OK(memtable_executor.init());
+
+    parquet::Utils::SlotDesc slot_descs[] = {{"c1", TYPE_INT_DESC}, {""}};
+    TupleDescriptor* tuple_desc = parquet::Utils::create_tuple_descriptor(_runtime_state.get(), &_pool, slot_descs);
+    auto make_chunk = [&]() {
+        ChunkPtr chunk = RuntimeChunkHelper::new_chunk(*tuple_desc, 4);
+        for (int i = 0; i < 4; ++i) {
+            chunk->get_column_raw_ptr_by_index(0)->append_datum(Datum(i));
+        }
+        return chunk;
+    };
+
+    auto run_case = [&](bool throw_in_init) {
+        std::atomic<int> init_calls{0};
+        std::atomic<int> close_calls{0};
+        std::atomic<int> enqueue_calls{0};
+        std::atomic<bool> writer_destroyed{false};
+        std::atomic<bool> stream_destroyed_after_writer{false};
+
+        class TrackingWritableFile final : public WritableFile {
+        public:
+            TrackingWritableFile(std::atomic<bool>* writer_destroyed, std::atomic<bool>* stream_after_writer)
+                    : _writer_destroyed(writer_destroyed), _stream_after_writer(stream_after_writer) {}
+            ~TrackingWritableFile() override {
+                _stream_after_writer->store(_writer_destroyed->load(std::memory_order_acquire),
+                                            std::memory_order_release);
+            }
+            Status append(const Slice&) override { return Status::OK(); }
+            Status appendv(const Slice*, size_t) override { return Status::OK(); }
+            Status pre_allocate(uint64_t) override { return Status::OK(); }
+            Status close() override { return Status::OK(); }
+            Status flush(FlushMode) override { return Status::OK(); }
+            Status sync() override { return Status::OK(); }
+            uint64_t size() const override { return 0; }
+            const std::string& filename() const override { return _name; }
+
+        private:
+            std::atomic<bool>* _writer_destroyed;
+            std::atomic<bool>* _stream_after_writer;
+            std::string _name = "tracking.parquet";
+        };
+
+        class InitFailWriter final : public formats::FileWriter {
+        public:
+            InitFailWriter(bool throw_err, std::atomic<int>* init_calls, std::atomic<int>* close_calls,
+                           std::atomic<bool>* destroyed)
+                    : _throw_err(throw_err),
+                      _init_calls(init_calls),
+                      _close_calls(close_calls),
+                      _destroyed(destroyed) {}
+            ~InitFailWriter() override { _destroyed->store(true, std::memory_order_release); }
+            Status init() override {
+                _init_calls->fetch_add(1);
+                if (_throw_err) {
+                    throw std::runtime_error("simulated init exception");
+                }
+                return Status::IOError("simulated lazy open init failure");
+            }
+            int64_t get_written_bytes() override { return 0; }
+            int64_t get_allocated_bytes() override { return 0; }
+            int64_t get_flush_batch_size() override { return 64; }
+            Status write(Chunk*) override { return Status::OK(); }
+            bool supports_batch_write() const override { return true; }
+            Status write_batch(const std::vector<ChunkPtr>&) override { return Status::OK(); }
+            FileCommitResult close() override {
+                _close_calls->fetch_add(1);
+                return FileCommitResult{
+                        .io_status = Status::OK(), .format = formats::PARQUET, .location = "path/to/uninit.parquet"};
+            }
+
+        private:
+            bool _throw_err;
+            std::atomic<int>* _init_calls;
+            std::atomic<int>* _close_calls;
+            std::atomic<bool>* _destroyed;
+        };
+
+        class InitFailFactory final : public formats::FileWriterFactory {
+        public:
+            InitFailFactory(bool throw_err, std::atomic<int>* init_calls, std::atomic<int>* close_calls,
+                            std::atomic<bool>* writer_destroyed, std::atomic<bool>* stream_after_writer)
+                    : _throw_err(throw_err),
+                      _init_calls(init_calls),
+                      _close_calls(close_calls),
+                      _writer_destroyed(writer_destroyed),
+                      _stream_after_writer(stream_after_writer) {}
+            Status init() override { return Status::OK(); }
+            int64_t preferred_memtable_bytes() const override { return 16; }
+            StatusOr<WriterAndStream> create(const std::string&) const override {
+                WriterAndStream ws;
+                ws.writer = std::make_unique<InitFailWriter>(_throw_err, _init_calls, _close_calls, _writer_destroyed);
+                ws.stream = std::make_unique<Stream>(
+                        std::make_unique<TrackingWritableFile>(_writer_destroyed, _stream_after_writer), nullptr,
+                        nullptr);
+                return ws;
+            }
+
+        private:
+            bool _throw_err;
+            std::atomic<int>* _init_calls;
+            std::atomic<int>* _close_calls;
+            std::atomic<bool>* _writer_destroyed;
+            std::atomic<bool>* _stream_after_writer;
+        };
+
+        class CountingPoller final : public formats::AsyncFlushStreamPoller {
+        public:
+            explicit CountingPoller(std::atomic<int>* count) : _count(count) {}
+            void enqueue(std::shared_ptr<Stream> stream) override {
+                _count->fetch_add(1);
+                formats::AsyncFlushStreamPoller::enqueue(std::move(stream));
+            }
+
+        private:
+            std::atomic<int>* _count;
+        };
+
+        auto factory = std::make_shared<InitFailFactory>(throw_in_init, &init_calls, &close_calls, &writer_destroyed,
+                                                         &stream_destroyed_after_writer);
+        auto location_provider = std::make_shared<LocationProvider>(fs_base_path, "ffffff", 0, 0, "parquet");
+        auto ctx = std::make_shared<BufferPartitionChunkWriterContext>(BufferPartitionChunkWriterContext{
+                {factory, location_provider, 1024LL * 1024, false}, _runtime_state.get(), &memtable_executor});
+
+        CountingPoller poller(&enqueue_calls);
+        std::atomic<int> commit_calls{0};
+        std::mutex err_mu;
+        Status reported_err;
+        MemTablePartitionChunkWriter writer("c1", {}, ctx);
+        writer.set_io_poller(&poller);
+        writer.set_commit_callback([&](const CommitResult&) { commit_calls.fetch_add(1); });
+        writer.set_error_handler([&](const Status& st) {
+            std::lock_guard<std::mutex> l(err_mu);
+            if (reported_err.ok()) {
+                reported_err = st;
+            }
+        });
+        ASSERT_OK(writer.init());
+        EXPECT_EQ(0, init_calls.load());
+
+        ASSERT_OK(writer.write(make_chunk()));
+        ASSERT_TRUE(Awaitility().timeout(5 * 1000 * 1000).until([&]() { return writer.is_finished(); }));
+
+        EXPECT_EQ(1, init_calls.load());
+        EXPECT_EQ(0, close_calls.load());
+        EXPECT_EQ(0, enqueue_calls.load());
+        EXPECT_EQ(0, commit_calls.load());
+        EXPECT_TRUE(writer_destroyed.load(std::memory_order_acquire));
+        EXPECT_TRUE(stream_destroyed_after_writer.load(std::memory_order_acquire));
+        EXPECT_EQ(0, writer.inflight_flush_count());
+        EXPECT_EQ(0, writer.get_inflight_flush_bytes());
+
+        if (throw_in_init) {
+            EXPECT_TRUE(writer.status().is_internal_error()) << writer.status();
+            EXPECT_NE(std::string::npos, writer.status().message().find("simulated init exception"));
+        } else {
+            EXPECT_TRUE(writer.status().is_io_error()) << writer.status();
+        }
+        {
+            std::lock_guard<std::mutex> l(err_mu);
+            EXPECT_FALSE(reported_err.ok());
+        }
+
+        // Subsequent abort() and finish() must be safe, idempotent, and never invoke close()
+        // on an uninitialized writer.
+        Status abort_st = writer.abort(Status::Cancelled("later cancel"));
+        Status finish_st = writer.finish();
+        EXPECT_EQ(writer.status().code(), abort_st.code());
+        EXPECT_EQ(writer.status().code(), finish_st.code());
+        EXPECT_EQ(0, close_calls.load());
+        EXPECT_EQ(0, commit_calls.load());
+    };
+
+    run_case(/*throw_in_init=*/false);
+    run_case(/*throw_in_init=*/true);
+}
+
+TEST_F(PartitionChunkWriterTest, memtable_writer_async_flush_exception_records_error_and_releases_inflight) {
+    std::string fs_base_path = "base_path_p1_2_exc";
+    std::filesystem::create_directories(fs_base_path + "/c1");
+    DeferOp cleanup([&]() { std::filesystem::remove_all(fs_base_path); });
+
+    ConnectorSinkMemTableExecutor memtable_executor;
+    ASSERT_OK(memtable_executor.init());
+
+    parquet::Utils::SlotDesc slot_descs[] = {{"c1", TYPE_INT_DESC}, {""}};
+    TupleDescriptor* tuple_desc = parquet::Utils::create_tuple_descriptor(_runtime_state.get(), &_pool, slot_descs);
+    auto make_chunk = [&]() {
+        ChunkPtr chunk = RuntimeChunkHelper::new_chunk(*tuple_desc, 4);
+        for (int i = 0; i < 4; ++i) {
+            chunk->get_column_raw_ptr_by_index(0)->append_datum(Datum(i));
+        }
+        return chunk;
+    };
+
+    auto run_case = [&](bool throw_std_exception) {
+        std::atomic<int> close_calls{0};
+        std::atomic<int> ok_commits{0};
+        std::atomic<int> err_commits{0};
+
+        class ThrowingBatchWriter final : public formats::FileWriter {
+        public:
+            ThrowingBatchWriter(bool throw_std, std::atomic<int>* close_calls)
+                    : _throw_std(throw_std), _close_calls(close_calls) {}
+            Status init() override { return Status::OK(); }
+            int64_t get_written_bytes() override { return 0; }
+            int64_t get_allocated_bytes() override { return 0; }
+            int64_t get_flush_batch_size() override { return 64; }
+            Status write(Chunk*) override { return Status::OK(); }
+            bool supports_batch_write() const override { return true; }
+            Status write_batch(const std::vector<ChunkPtr>&) override {
+                if (_throw_std) {
+                    throw std::runtime_error("simulated async flush runtime error");
+                }
+                throw 42;
+            }
+            FileCommitResult close() override {
+                _close_calls->fetch_add(1);
+                return FileCommitResult{.io_status = Status::OK(),
+                                        .format = formats::PARQUET,
+                                        .file_statistics = {.record_count = 0},
+                                        .location = "path/to/throwing.parquet"};
+            }
+
+        private:
+            bool _throw_std;
+            std::atomic<int>* _close_calls;
+        };
+
+        class ThrowingFactory final : public formats::FileWriterFactory {
+        public:
+            ThrowingFactory(bool throw_std, std::atomic<int>* close_calls)
+                    : _throw_std(throw_std), _close_calls(close_calls) {}
+            Status init() override { return Status::OK(); }
+            int64_t preferred_memtable_bytes() const override { return 16; }
+            StatusOr<WriterAndStream> create(const std::string&) const override {
+                WriterAndStream ws;
+                ws.writer = std::make_unique<ThrowingBatchWriter>(_throw_std, _close_calls);
+                ws.stream = std::make_unique<Stream>(std::make_unique<MockFile>(), nullptr, nullptr);
+                return ws;
+            }
+
+        private:
+            bool _throw_std;
+            std::atomic<int>* _close_calls;
+        };
+
+        auto factory = std::make_shared<ThrowingFactory>(throw_std_exception, &close_calls);
+        auto location_provider = std::make_shared<LocationProvider>(fs_base_path, "ffffff", 0, 0, "parquet");
+        auto ctx = std::make_shared<BufferPartitionChunkWriterContext>(BufferPartitionChunkWriterContext{
+                {factory, location_provider, 1024LL * 1024, false}, _runtime_state.get(), &memtable_executor});
+
+        MockPoller poller;
+        std::mutex err_mu;
+        Status reported_err;
+        auto writer = std::make_shared<MemTablePartitionChunkWriter>("c1", std::vector<int8_t>{}, ctx);
+        writer->set_io_poller(&poller);
+        writer->set_commit_callback([&](const CommitResult& r) {
+            if (r.file_result.io_status.ok()) {
+                ok_commits.fetch_add(1);
+            } else {
+                err_commits.fetch_add(1);
+            }
+        });
+        writer->set_error_handler([&](const Status& st) {
+            std::lock_guard<std::mutex> l(err_mu);
+            if (reported_err.ok()) {
+                reported_err = st;
+            }
+        });
+        ASSERT_OK(writer->init());
+
+        std::vector<PartitionChunkWriterPtr> writers{writer};
+        PartitionChunkWriterMemoryManager op_mem_mgr;
+        ASSERT_OK(op_mem_mgr.init(&writers, &poller));
+
+        ASSERT_OK(writer->write(make_chunk()));
+        ASSERT_TRUE(Awaitility().timeout(5 * 1000 * 1000).until([&]() { return writer->is_finished(); }));
+
+        EXPECT_TRUE(writer->status().is_internal_error()) << writer->status();
+        if (throw_std_exception) {
+            EXPECT_NE(std::string::npos, writer->status().message().find("simulated async flush runtime error"));
+        }
+        {
+            std::lock_guard<std::mutex> l(err_mu);
+            EXPECT_TRUE(reported_err.is_internal_error()) << reported_err;
+        }
+        EXPECT_EQ(1, close_calls.load());
+        EXPECT_EQ(0, ok_commits.load());
+        EXPECT_EQ(1, err_commits.load());
+        EXPECT_EQ(0, writer->inflight_flush_count());
+        EXPECT_EQ(0, writer->get_inflight_flush_bytes());
+        EXPECT_FALSE(writer->has_inflight_backpressure());
+        EXPECT_EQ(0, op_mem_mgr.releasable_memory());
+    };
+
+    run_case(/*throw_std_exception=*/true);
+    run_case(/*throw_std_exception=*/false);
+}
+
+TEST_F(PartitionChunkWriterTest, memtable_writer_cancelled_queued_flush_records_error_and_releases_inflight) {
+    SCOPED_UPDATE(int32_t, config::connector_sink_memtable_max_inflight_flushes, 2);
+    SCOPED_UPDATE(int32_t, config::connector_sink_memtable_flush_threads, 1);
+
+    std::string fs_base_path = "base_path_p1_2_cancel";
+    std::filesystem::create_directories(fs_base_path + "/c1");
+    DeferOp cleanup([&]() { std::filesystem::remove_all(fs_base_path); });
+
+    ConnectorSinkMemTableExecutor memtable_executor;
+    ASSERT_OK(memtable_executor.init());
+
+    std::promise<void> entered_first_flush;
+    std::promise<void> release_first_flush;
+    std::atomic<bool> release_signaled{false};
+    auto signal_release = [&]() {
+        if (!release_signaled.exchange(true)) {
+            release_first_flush.set_value();
+        }
+    };
+    DeferOp ensure_unblocked([&]() { signal_release(); });
+    auto entered_future = entered_first_flush.get_future();
+    auto release_future = release_first_flush.get_future().share();
+    std::atomic<int> batch_calls{0};
+
+    class BlockingBatchWriter final : public formats::FileWriter {
+    public:
+        BlockingBatchWriter(std::promise<void>* entered, std::shared_future<void> release, std::atomic<int>* calls)
+                : _entered(entered), _release(std::move(release)), _calls(calls) {}
+        Status init() override { return Status::OK(); }
+        int64_t get_written_bytes() override { return _bytes; }
+        int64_t get_allocated_bytes() override { return 0; }
+        int64_t get_flush_batch_size() override { return 64; }
+        Status write(Chunk*) override { return Status::OK(); }
+        bool supports_batch_write() const override { return true; }
+        Status write_batch(const std::vector<ChunkPtr>& chunks) override {
+            if (_calls->fetch_add(1) == 0) {
+                _entered->set_value();
+                _release.wait();
+            }
+            for (const auto& c : chunks) {
+                _bytes += static_cast<int64_t>(c->bytes_usage());
+            }
+            return Status::OK();
+        }
+        FileCommitResult close() override {
+            return FileCommitResult{.io_status = Status::OK(),
+                                    .format = formats::PARQUET,
+                                    .file_statistics = {.record_count = 4, .file_size = _bytes},
+                                    .location = "path/to/cancel.parquet"};
+        }
+
+    private:
+        std::promise<void>* _entered;
+        std::shared_future<void> _release;
+        std::atomic<int>* _calls;
+        int64_t _bytes = 0;
+    };
+
+    class BlockingFactory final : public formats::FileWriterFactory {
+    public:
+        BlockingFactory(std::promise<void>* entered, std::shared_future<void> release, std::atomic<int>* calls)
+                : _entered(entered), _release(std::move(release)), _calls(calls) {}
+        Status init() override { return Status::OK(); }
+        int64_t preferred_memtable_bytes() const override { return 16; }
+        StatusOr<WriterAndStream> create(const std::string&) const override {
+            WriterAndStream ws;
+            ws.writer = std::make_unique<BlockingBatchWriter>(_entered, _release, _calls);
+            ws.stream = std::make_unique<Stream>(std::make_unique<MockFile>(), nullptr, nullptr);
+            return ws;
+        }
+
+    private:
+        std::promise<void>* _entered;
+        std::shared_future<void> _release;
+        std::atomic<int>* _calls;
+    };
+
+    auto factory = std::make_shared<BlockingFactory>(&entered_first_flush, release_future, &batch_calls);
+    auto location_provider = std::make_shared<LocationProvider>(fs_base_path, "ffffff", 0, 0, "parquet");
+    auto ctx = std::make_shared<BufferPartitionChunkWriterContext>(BufferPartitionChunkWriterContext{
+            {factory, location_provider, 1024LL * 1024, false}, _runtime_state.get(), &memtable_executor});
+
+    // Declare writer inside inner scope so its ThreadPoolToken is destroyed before memtable_executor.
+    {
+        MockPoller poller;
+        std::mutex err_mu;
+        Status reported_err;
+        auto writer = std::make_shared<MemTablePartitionChunkWriter>("c1", std::vector<int8_t>{}, ctx);
+        writer->set_io_poller(&poller);
+        writer->set_commit_callback([](const CommitResult&) {});
+        writer->set_error_handler([&](const Status& st) {
+            std::lock_guard<std::mutex> l(err_mu);
+            if (reported_err.ok()) {
+                reported_err = st;
+            }
+        });
+        ASSERT_OK(writer->init());
+
+        std::vector<PartitionChunkWriterPtr> writers{writer};
+        PartitionChunkWriterMemoryManager op_mem_mgr;
+        ASSERT_OK(op_mem_mgr.init(&writers, &poller));
+
+        parquet::Utils::SlotDesc slot_descs[] = {{"c1", TYPE_INT_DESC}, {""}};
+        TupleDescriptor* tuple_desc = parquet::Utils::create_tuple_descriptor(_runtime_state.get(), &_pool, slot_descs);
+        auto make_chunk = [&](int32_t base) {
+            ChunkPtr chunk = RuntimeChunkHelper::new_chunk(*tuple_desc, 4);
+            for (int i = 0; i < 4; ++i) {
+                chunk->get_column_raw_ptr_by_index(0)->append_datum(Datum(base + i));
+            }
+            return chunk;
+        };
+
+        ChunkPtr chunk1 = make_chunk(0);
+        ChunkPtr chunk2 = make_chunk(100);
+        const int64_t expected_two_batch_bytes =
+                static_cast<int64_t>(chunk1->bytes_usage()) + static_cast<int64_t>(chunk2->bytes_usage());
+
+        // Batch 1 starts running and blocks inside write_batch(); Batch 2 stays queued on the SERIAL token.
+        ASSERT_OK(writer->write(chunk1));
+        ASSERT_EQ(std::future_status::ready, entered_future.wait_for(std::chrono::seconds(5)));
+        ASSERT_OK(writer->write(chunk2));
+
+        EXPECT_EQ(2, writer->inflight_flush_count());
+        EXPECT_EQ(expected_two_batch_bytes, writer->get_inflight_flush_bytes());
+        EXPECT_EQ(expected_two_batch_bytes, op_mem_mgr.releasable_memory());
+
+        // Shut down the pool while Batch 1 is running so Batch 2 is dropped/cancelled without executing.
+        std::thread shutdown_thread([&]() { memtable_executor.get_thread_pool()->shutdown(); });
+        DeferOp join_shutdown([&]() {
+            signal_release();
+            if (shutdown_thread.joinable()) {
+                shutdown_thread.join();
+            }
+        });
+        ASSERT_TRUE(Awaitility().timeout(5 * 1000 * 1000).until([&]() {
+            return !memtable_executor.get_thread_pool()->is_pool_status_ok();
+        }));
+        signal_release();
+        shutdown_thread.join();
+
+        // Even BEFORE calling wait_flush() or is_finished(), cancellation must have recorded Aborted
+        // (no silent OK / data loss) and released all inflight counts & bytes (no leak/hang).
+        EXPECT_EQ(1, batch_calls.load());
+        EXPECT_TRUE(writer->status().is_aborted()) << writer->status();
+        {
+            std::lock_guard<std::mutex> l(err_mu);
+            EXPECT_TRUE(reported_err.is_aborted()) << reported_err;
+        }
+        EXPECT_EQ(0, writer->inflight_flush_count());
+        EXPECT_EQ(0, writer->get_inflight_flush_bytes());
+        EXPECT_FALSE(writer->has_inflight_backpressure());
+        EXPECT_EQ(0, op_mem_mgr.releasable_memory());
+    }
+}
+
+TEST_F(PartitionChunkWriterTest, sink_memory_manager_dual_driver_unblocks_driver_b_when_driver_a_flush_completes) {
+    SCOPED_UPDATE(double, config::connector_sink_mem_low_watermark_ratio, 0.1);
+    SCOPED_UPDATE(double, config::connector_sink_mem_urgent_space_ratio, 0.05);
+    SCOPED_UPDATE(int32_t, config::connector_sink_memtable_max_inflight_flushes, 2);
+
+    std::string fs_base_path = "base_path_p1_3_dual_driver";
+    std::filesystem::create_directories(fs_base_path + "/c1");
+    DeferOp cleanup([&]() { std::filesystem::remove_all(fs_base_path); });
+
+    ConnectorSinkMemTableExecutor memtable_executor;
+    ASSERT_OK(memtable_executor.init());
+
+    std::promise<void> entered_flush;
+    std::promise<void> release_flush;
+    std::atomic<bool> release_signaled{false};
+    auto signal_release = [&]() {
+        if (!release_signaled.exchange(true)) {
+            release_flush.set_value();
+        }
+    };
+    DeferOp ensure_unblocked([&]() { signal_release(); });
+    auto entered_future = entered_flush.get_future();
+    auto release_future = release_flush.get_future().share();
+
+    class BlockingBatchWriter final : public formats::FileWriter {
+    public:
+        BlockingBatchWriter(std::promise<void>* entered, std::shared_future<void> release)
+                : _entered(entered), _release(std::move(release)) {}
+        Status init() override { return Status::OK(); }
+        int64_t get_written_bytes() override { return _bytes; }
+        int64_t get_allocated_bytes() override { return 0; }
+        int64_t get_flush_batch_size() override { return 64; }
+        Status write(Chunk*) override { return Status::OK(); }
+        bool supports_batch_write() const override { return true; }
+        Status write_batch(const std::vector<ChunkPtr>& chunks) override {
+            if (_entered != nullptr && !_signaled.exchange(true)) {
+                _entered->set_value();
+                _release.wait();
+            }
+            for (const auto& c : chunks) {
+                _bytes += static_cast<int64_t>(c->bytes_usage());
+            }
+            return Status::OK();
+        }
+        FileCommitResult close() override {
+            return FileCommitResult{.io_status = Status::OK(),
+                                    .format = formats::PARQUET,
+                                    .file_statistics = {.record_count = 4, .file_size = _bytes},
+                                    .location = "path/to/dual_driver.parquet"};
+        }
+
+    private:
+        std::promise<void>* _entered;
+        std::shared_future<void> _release;
+        std::atomic<bool> _signaled{false};
+        int64_t _bytes = 0;
+    };
+
+    class BlockingFactory final : public formats::FileWriterFactory {
+    public:
+        BlockingFactory(std::promise<void>* entered, std::shared_future<void> release)
+                : _entered(entered), _release(std::move(release)) {}
+        Status init() override { return Status::OK(); }
+        int64_t preferred_memtable_bytes() const override { return 16; }
+        StatusOr<WriterAndStream> create(const std::string&) const override {
+            WriterAndStream ws;
+            ws.writer = std::make_unique<BlockingBatchWriter>(_entered, _release);
+            ws.stream = std::make_unique<Stream>(std::make_unique<MockFile>(), nullptr, nullptr);
+            return ws;
+        }
+
+    private:
+        std::promise<void>* _entered;
+        std::shared_future<void> _release;
+    };
+
+    auto factory_a = std::make_shared<BlockingFactory>(&entered_flush, release_future);
+    auto factory_b = std::make_shared<BlockingFactory>(nullptr, release_future);
+    auto location_provider = std::make_shared<LocationProvider>(fs_base_path, "ffffff", 0, 0, "parquet");
+    auto ctx_a = std::make_shared<BufferPartitionChunkWriterContext>(BufferPartitionChunkWriterContext{
+            {factory_a, location_provider, 1024LL * 1024, false}, _runtime_state.get(), &memtable_executor});
+    auto ctx_b = std::make_shared<BufferPartitionChunkWriterContext>(BufferPartitionChunkWriterContext{
+            {factory_b, location_provider, 1024LL * 1024, false}, _runtime_state.get(), &memtable_executor});
+
+    MockPoller poller_a;
+    MockPoller poller_b;
+    auto writer_a = std::make_shared<MemTablePartitionChunkWriter>("c1", std::vector<int8_t>{}, ctx_a);
+    auto writer_b = std::make_shared<MemTablePartitionChunkWriter>("c1", std::vector<int8_t>{}, ctx_b);
+    writer_a->set_io_poller(&poller_a);
+    writer_a->set_commit_callback([](const CommitResult&) {});
+    writer_a->set_error_handler([](const Status& st) { FAIL() << st; });
+    writer_b->set_io_poller(&poller_b);
+    writer_b->set_commit_callback([](const CommitResult&) {});
+    writer_b->set_error_handler([](const Status& st) { FAIL() << st; });
+    ASSERT_OK(writer_a->init());
+    ASSERT_OK(writer_b->init());
+
+    // Configure memory tracker under low watermark (available = 50 <= low_watermark = 100).
+    MemTracker query_pool_tracker(MemTrackerType::QUERY_POOL, 1000, "p1_3_dual_driver_pool");
+    MemTracker query_tracker(MemTrackerType::QUERY, -1, "p1_3_dual_driver_query");
+    query_pool_tracker.consume(950);
+    SinkMemoryManager sink_mem_mgr(&query_pool_tracker, &query_tracker);
+
+    std::vector<PartitionChunkWriterPtr> writers_a;
+    std::vector<PartitionChunkWriterPtr> writers_b{writer_b};
+    auto op_mgr_a = std::make_unique<PartitionChunkWriterMemoryManager>();
+    auto op_mgr_b = std::make_unique<PartitionChunkWriterMemoryManager>();
+    ASSERT_OK(op_mgr_a->init(&writers_a, &poller_a));
+    ASSERT_OK(op_mgr_b->init(&writers_b, &poller_b));
+    auto* mgr_a = sink_mem_mgr.register_child_manager(std::move(op_mgr_a));
+    auto* mgr_b = sink_mem_mgr.register_child_manager(std::move(op_mgr_b));
+
+    // Mirror production PartitionedConnectorChunkSink: writer_a is appended AFTER op_mgr_a->init().
+    writers_a.push_back(writer_a);
+
+    parquet::Utils::SlotDesc slot_descs[] = {{"c1", TYPE_INT_DESC}, {""}};
+    TupleDescriptor* tuple_desc = parquet::Utils::create_tuple_descriptor(_runtime_state.get(), &_pool, slot_descs);
+    ChunkPtr chunk = RuntimeChunkHelper::new_chunk(*tuple_desc, 4);
+    for (int i = 0; i < 4; ++i) {
+        chunk->get_column_raw_ptr_by_index(0)->append_datum(Datum(i));
+    }
+
+    // Driver A submits an async flush and checks need_input() once while inflight > 0.
+    ASSERT_OK(writer_a->write(chunk));
+    ASSERT_EQ(std::future_status::ready, entered_future.wait_for(std::chrono::seconds(5)));
+    EXPECT_FALSE(sink_mem_mgr.can_accept_more_input(mgr_a));
+    EXPECT_GT(mgr_a->releasable_memory(), 0);
+
+    // While Driver A's flush is still in flight under low watermark, Driver B is backpressured.
+    EXPECT_FALSE(sink_mem_mgr.can_accept_more_input(mgr_b));
+
+    // Driver A now reaches EOF and NEVER calls need_input() / update_releasable_memory() again.
+    signal_release();
+    ASSERT_OK(writer_a->finish());
+    ASSERT_TRUE(Awaitility().timeout(5 * 1000 * 1000).until([&]() { return writer_a->is_finished(); }));
+    EXPECT_EQ(0, writer_a->get_inflight_flush_bytes());
+
+    // Without any further call on mgr_a, Driver A's releasable memory must immediately reflect 0
+    // and Driver B must be unblocked right away.
+    EXPECT_EQ(0, mgr_a->releasable_memory());
+    EXPECT_TRUE(sink_mem_mgr.can_accept_more_input(mgr_b));
+
+    // Closing mgr_a must explicitly zero any cached occupied/releasable memory.
+    mgr_a->close();
+    EXPECT_EQ(0, mgr_a->releasable_memory());
+    EXPECT_EQ(0, mgr_a->writer_occupied_memory());
+    EXPECT_TRUE(sink_mem_mgr.can_accept_more_input(mgr_b));
+}
+
+TEST_F(PartitionChunkWriterTest, memtable_writer_sorted_bounds_memtable_cap_and_rotates_sorted_files) {
+    SCOPED_UPDATE(bool, config::enable_connector_sink_memtable, true);
+    SCOPED_UPDATE(int32_t, config::connector_sink_memtable_max_inflight_flushes, 2);
+
+    ConnectorSinkMemTableExecutor executor;
+    ASSERT_OK(executor.init());
+
+    std::mutex mu;
+    std::vector<std::vector<int32_t>> committed_file_rows;
+
+    class SortedRecordingWriter final : public formats::FileWriter {
+    public:
+        SortedRecordingWriter(std::mutex* mu, std::vector<std::vector<int32_t>>* files) : _mu(mu), _files(files) {}
+        Status init() override { return Status::OK(); }
+        int64_t get_written_bytes() override { return _bytes; }
+        int64_t get_allocated_bytes() override { return 0; }
+        int64_t get_flush_batch_size() override { return 256LL * 1024; }
+        Status write(Chunk*) override { return Status::InternalError("unexpected scalar write()"); }
+        bool supports_batch_write() const override { return true; }
+        Status write_batch(const std::vector<ChunkPtr>& chunks, std::span<const PermutationItem> permutation) override {
+            for (const auto& p : permutation) {
+                int32_t val = chunks[p.chunk_index]->get_column_by_index(0)->get(p.index_in_chunk).get_int32();
+                _rows.push_back(val);
+                _bytes += sizeof(int32_t);
+            }
+            return Status::OK();
+        }
+        FileCommitResult close() override {
+            {
+                std::lock_guard<std::mutex> l(*_mu);
+                _files->push_back(_rows);
+            }
+            formats::FileStatistics stats;
+            stats.record_count = static_cast<int64_t>(_rows.size());
+            stats.file_size = _bytes;
+            return FileCommitResult{.io_status = Status::OK(),
+                                    .format = formats::PARQUET,
+                                    .file_statistics = std::move(stats),
+                                    .location = "path/to/sorted_bounded.parquet"};
+        }
+
+    private:
+        std::mutex* _mu;
+        std::vector<std::vector<int32_t>>* _files;
+        std::vector<int32_t> _rows;
+        int64_t _bytes = 0;
+    };
+
+    class BoundedSortedFactory final : public formats::FileWriterFactory {
+    public:
+        BoundedSortedFactory(int64_t preferred_bytes, std::mutex* mu, std::vector<std::vector<int32_t>>* files)
+                : _preferred_bytes(preferred_bytes), _mu(mu), _files(files) {}
+        Status init() override { return Status::OK(); }
+        int64_t preferred_memtable_bytes() const override { return _preferred_bytes; }
+        StatusOr<WriterAndStream> create(const std::string&) const override {
+            WriterAndStream ws;
+            ws.writer = std::make_unique<SortedRecordingWriter>(_mu, _files);
+            ws.stream = std::make_unique<Stream>(std::make_unique<MockFile>(), nullptr, nullptr);
+            return ws;
+        }
+
+    private:
+        int64_t _preferred_bytes;
+        std::mutex* _mu;
+        std::vector<std::vector<int32_t>>* _files;
+    };
+
+    constexpr int64_t kOneGiB = 1024LL * 1024 * 1024;
+    constexpr int64_t k128MiB = 128LL * 1024 * 1024;
+    constexpr int64_t k256KiB = 256LL * 1024;
+
+    auto location_provider = std::make_shared<LocationProvider>("base_path_p1_4", "ffffff", 0, 0, "parquet");
+    auto evaluators = std::make_shared<std::vector<std::unique_ptr<ColumnEvaluator>>>(
+            ColumnSlotIdEvaluator::from_types({TYPE_INT_DESC}));
+    auto ordering = std::make_shared<SortOrdering>();
+    ordering->sort_key_idxes = {0};
+    ordering->sort_descs.descs.emplace_back(true, true);
+
+    // 1. With Iceberg default 1 GiB max_file_size and 128 MiB MemTable cap, sorted _memtable_max_bytes
+    //    must stay strictly capped at 128 MiB (never raised to 1 GiB).
+    {
+        SCOPED_UPDATE(int64_t, config::connector_sink_memtable_max_bytes, k128MiB);
+        auto factory = std::make_shared<BoundedSortedFactory>(k128MiB, &mu, &committed_file_rows);
+        auto ctx = std::make_shared<BufferPartitionChunkWriterContext>();
+        ctx->file_writer_factory = factory;
+        ctx->location_provider = location_provider;
+        ctx->max_file_size = kOneGiB;
+        ctx->state = _runtime_state.get();
+        ctx->memtable_executor = &executor;
+        ctx->column_evaluators = evaluators;
+        ctx->sort_ordering = ordering;
+
+        MemTablePartitionChunkWriter writer("p1", {}, ctx);
+        EXPECT_EQ(k128MiB, writer.memtable_max_bytes());
+        EXPECT_LT(writer.memtable_max_bytes(), kOneGiB);
+    }
+
+    // 2. With 1 GiB max_file_size and 256 KiB MemTable cap on a narrow single-INT column,
+    //    accumulation must honor both the 256 KiB cap and per-row sort overhead (24 B/row),
+    //    rotating multiple individually globally-sorted Parquet files without growing toward 1 GiB.
+    {
+        SCOPED_UPDATE(int64_t, config::connector_sink_memtable_max_bytes, k256KiB);
+        auto factory = std::make_shared<BoundedSortedFactory>(k256KiB, &mu, &committed_file_rows);
+        auto ctx = std::make_shared<BufferPartitionChunkWriterContext>();
+        ctx->file_writer_factory = factory;
+        ctx->location_provider = location_provider;
+        ctx->max_file_size = kOneGiB;
+        ctx->state = _runtime_state.get();
+        ctx->memtable_executor = &executor;
+        ctx->column_evaluators = evaluators;
+        ctx->sort_ordering = ordering;
+
+        MockPoller poller;
+        std::atomic<int> commits{0};
+        MemTablePartitionChunkWriter writer("p1", {}, ctx);
+        EXPECT_EQ(k256KiB, writer.memtable_max_bytes());
+        writer.set_io_poller(&poller);
+        writer.set_commit_callback([&](const CommitResult& r) {
+            ASSERT_OK(r.file_result.io_status);
+            commits.fetch_add(1);
+        });
+        writer.set_error_handler([](const Status& st) { FAIL() << st; });
+        ASSERT_OK(writer.init());
+
+        // 6 chunks x 4096 INT32 rows = 24,576 rows (~96 KiB raw, ~686 KiB with 24 B/row sort overhead).
+        // Must trigger multiple bounded sorted file rotations even though raw bytes < 256 KiB << 1 GiB.
+        constexpr int kNumChunks = 6;
+        constexpr int kRowsPerChunk = 4096;
+        std::vector<int32_t> expected_all;
+        expected_all.reserve(kNumChunks * kRowsPerChunk);
+        for (int c = 0; c < kNumChunks; ++c) {
+            auto chunk = std::make_shared<Chunk>();
+            auto col = Int32Column::create();
+            for (int r = 0; r < kRowsPerChunk; ++r) {
+                int32_t val = (kNumChunks - c) * 100000 - r;
+                col->append(val);
+                expected_all.push_back(val);
+            }
+            chunk->append_column(std::move(col), 0);
+            ASSERT_OK(writer.write(chunk));
+        }
+        ASSERT_OK(writer.finish());
+        ASSERT_TRUE(Awaitility().timeout(5 * 1000 * 1000).until([&]() { return writer.is_finished(); }));
+        ASSERT_OK(writer.status());
+
+        EXPECT_GE(commits.load(), 2);
+        ASSERT_EQ(static_cast<size_t>(commits.load()), committed_file_rows.size());
+
+        std::vector<int32_t> actual_all;
+        for (const auto& file_rows : committed_file_rows) {
+            EXPECT_FALSE(file_rows.empty());
+            EXPECT_LT(file_rows.size(), expected_all.size());
+            EXPECT_TRUE(std::is_sorted(file_rows.begin(), file_rows.end()));
+            actual_all.insert(actual_all.end(), file_rows.begin(), file_rows.end());
+        }
+        std::sort(expected_all.begin(), expected_all.end());
+        std::sort(actual_all.begin(), actual_all.end());
+        EXPECT_EQ(expected_all, actual_all);
+    }
 }
 
 } // namespace

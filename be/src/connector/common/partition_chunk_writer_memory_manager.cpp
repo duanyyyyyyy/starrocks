@@ -18,22 +18,54 @@
 
 namespace starrocks::connector {
 
+void PartitionChunkWriterMemoryManager::_attach_candidates(std::vector<PartitionChunkWriterPtr>* writers) {
+    if (writers == nullptr) {
+        return;
+    }
+    for (auto& writer : *writers) {
+        if (writer != nullptr) {
+            (void)writer->attach_inflight_memory_tracker(_inflight_flush_memory);
+        }
+    }
+}
+
 Status PartitionChunkWriterMemoryManager::init(std::vector<PartitionChunkWriterPtr>* writers,
                                                formats::AsyncFlushStreamPoller* io_poller) {
+    for (auto* candidates : _candidate_lists) {
+        if (candidates == nullptr) {
+            continue;
+        }
+        for (auto& writer : *candidates) {
+            if (writer != nullptr) {
+                (void)writer->attach_inflight_memory_tracker(nullptr);
+            }
+        }
+    }
     _candidate_lists.clear();
-    _candidate_lists.push_back(writers);
+    _io_releasable_memory.store(0, std::memory_order_relaxed);
+    _untracked_inflight_memory.store(0, std::memory_order_relaxed);
+    _writer_occupied_memory.store(0, std::memory_order_relaxed);
     _io_poller = io_poller;
+    _closed.store(false, std::memory_order_release);
+    if (writers != nullptr) {
+        _candidate_lists.push_back(writers);
+        _attach_candidates(writers);
+    }
     return Status::OK();
 }
 
 void PartitionChunkWriterMemoryManager::add_candidates(std::vector<PartitionChunkWriterPtr>* writers) {
-    if (writers == nullptr) {
+    if (writers == nullptr || _closed.load(std::memory_order_acquire)) {
         return;
     }
     _candidate_lists.push_back(writers);
+    _attach_candidates(writers);
 }
 
 bool PartitionChunkWriterMemoryManager::kill_victim() {
+    if (_closed.load(std::memory_order_acquire)) {
+        return false;
+    }
     // Find a target file writer to flush across all registered candidate lists.
     // For buffered partition writer, choose the the writer with the largest file size.
     // For spillable partition writer, choose the the writer with the largest memory size that can be spilled.
@@ -43,6 +75,9 @@ bool PartitionChunkWriterMemoryManager::kill_victim() {
             continue;
         }
         for (auto& writer : *candidates) {
+            if (writer == nullptr) {
+                continue;
+            }
             int64_t flushable_bytes = writer->get_flushable_bytes();
             if (flushable_bytes == 0) {
                 continue;
@@ -67,26 +102,40 @@ bool PartitionChunkWriterMemoryManager::kill_victim() {
 }
 
 int64_t PartitionChunkWriterMemoryManager::update_releasable_memory() {
-    int64_t releasable_memory = _io_poller->releasable_memory();
+    if (_closed.load(std::memory_order_acquire)) {
+        return 0;
+    }
+    const int64_t io_releasable = _io_poller != nullptr ? _io_poller->releasable_memory() : 0;
+    _io_releasable_memory.store(io_releasable, std::memory_order_relaxed);
+
+    int64_t untracked_inflight = 0;
     for (auto* candidates : _candidate_lists) {
         if (candidates == nullptr) {
             continue;
         }
         for (auto& writer : *candidates) {
-            releasable_memory += writer->get_inflight_flush_bytes();
+            if (writer == nullptr) {
+                continue;
+            }
+            if (!writer->attach_inflight_memory_tracker(_inflight_flush_memory)) {
+                untracked_inflight += writer->get_inflight_flush_bytes();
+            }
         }
     }
-    _releasable_memory.store(releasable_memory);
-    return releasable_memory;
+    _untracked_inflight_memory.store(untracked_inflight, std::memory_order_relaxed);
+    return releasable_memory();
 }
 
 bool PartitionChunkWriterMemoryManager::has_inflight_backpressure() const {
+    if (_closed.load(std::memory_order_acquire)) {
+        return false;
+    }
     for (auto* candidates : _candidate_lists) {
         if (candidates == nullptr) {
             continue;
         }
         for (const auto& writer : *candidates) {
-            if (writer->has_inflight_backpressure()) {
+            if (writer != nullptr && writer->has_inflight_backpressure()) {
                 return true;
             }
         }
@@ -95,17 +144,45 @@ bool PartitionChunkWriterMemoryManager::has_inflight_backpressure() const {
 }
 
 int64_t PartitionChunkWriterMemoryManager::update_writer_occupied_memory() {
+    if (_closed.load(std::memory_order_acquire)) {
+        return 0;
+    }
     int64_t writer_occupied_memory = 0;
     for (auto* candidates : _candidate_lists) {
         if (candidates == nullptr) {
             continue;
         }
         for (auto& writer : *candidates) {
+            if (writer == nullptr) {
+                continue;
+            }
+            (void)writer->attach_inflight_memory_tracker(_inflight_flush_memory);
             writer_occupied_memory += writer->get_flushable_bytes();
         }
     }
-    _writer_occupied_memory.store(writer_occupied_memory);
+    _writer_occupied_memory.store(writer_occupied_memory, std::memory_order_relaxed);
     return writer_occupied_memory;
+}
+
+void PartitionChunkWriterMemoryManager::close() {
+    if (_closed.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    for (auto* candidates : _candidate_lists) {
+        if (candidates == nullptr) {
+            continue;
+        }
+        for (auto& writer : *candidates) {
+            if (writer != nullptr) {
+                (void)writer->attach_inflight_memory_tracker(nullptr);
+            }
+        }
+    }
+    _candidate_lists.clear();
+    _io_poller = nullptr;
+    _io_releasable_memory.store(0, std::memory_order_relaxed);
+    _untracked_inflight_memory.store(0, std::memory_order_relaxed);
+    _writer_occupied_memory.store(0, std::memory_order_relaxed);
 }
 
 } // namespace starrocks::connector

@@ -77,6 +77,18 @@ void MemTableFlushTask::run() {
     }
 }
 
+void MemTableFlushTask::cancel() {
+    if (!_cancel_func) {
+        return;
+    }
+    if (_mem_tracker != nullptr) {
+        SCOPED_THREAD_LOCAL_MEM_TRACKER_SETTER(_mem_tracker);
+        _cancel_func();
+    } else {
+        _cancel_func();
+    }
+}
+
 void ChunkSpillTask::run() {
     SCOPED_THREAD_LOCAL_MEM_TRACKER_SETTER(_mem_tracker);
     auto res = _load_chunk_spiller->spill(*_chunk);

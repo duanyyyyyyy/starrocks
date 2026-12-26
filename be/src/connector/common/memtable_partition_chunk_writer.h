@@ -83,8 +83,18 @@ public:
                _inflight_flush_count.load(std::memory_order_acquire) >= _max_inflight_flushes;
     }
 
+    bool attach_inflight_memory_tracker(const std::shared_ptr<std::atomic<int64_t>>& tracker) override;
+
+    int64_t memtable_max_bytes() const { return _memtable_max_bytes; }
+
+    int32_t inflight_flush_count() const { return _inflight_flush_count.load(std::memory_order_acquire); }
+
 private:
+    struct InflightFlushState;
+
     bool _is_sorted() const { return _sort_ordering != nullptr && !_sort_ordering->sort_key_idxes.empty(); }
+
+    int64_t _active_memtable_budget_bytes() const;
 
     Status _ensure_sort_key_evaluators();
 
@@ -93,6 +103,12 @@ private:
     Status _seal_and_submit(bool close_file, bool wait_for_slot);
 
     Status _execute_flush(MemTableBatch batch, bool close_file);
+
+    Status _execute_flush_catching(MemTableBatch batch, bool close_file) noexcept;
+
+    void _abort_after_flush_failure(const Status& st) noexcept;
+
+    void _release_inflight_accounting(int64_t batch_bytes, bool close_file) noexcept;
 
     ChunkMemTable _active_memtable;
     int64_t _rowgroup_target_bytes = 0;
@@ -113,7 +129,12 @@ private:
     std::atomic<int32_t> _pending_close_flushes{0};
     std::atomic<int64_t> _written_bytes{0};
     std::atomic<int64_t> _flushable_file_bytes{0};
+    std::atomic<bool> _shutting_down{false};
     bool _has_submitted_flush = false;
+
+    // Shared atomic counter owned by PartitionChunkWriterMemoryManager (updated under _flush_mutex).
+    std::shared_ptr<std::atomic<int64_t>> _inflight_memory_tracker;
+    std::atomic<const std::atomic<int64_t>*> _attached_tracker_raw{nullptr};
 
     mutable std::mutex _flush_mutex;
     std::condition_variable _flush_cv;

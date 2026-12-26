@@ -15,6 +15,7 @@
 #include "connector_primitive/sink_memory_manager.h"
 
 #include <algorithm>
+#include <mutex>
 
 #include "common/config_connector_sink_fwd.h"
 #include "common/logging.h"
@@ -34,6 +35,7 @@ SinkMemoryManager::SinkMemoryManager(MemTracker* query_pool_tracker, MemTracker*
 SinkOperatorMemoryManager* SinkMemoryManager::register_child_manager(
         std::unique_ptr<SinkOperatorMemoryManager> child_manager) {
     DCHECK(child_manager != nullptr);
+    std::unique_lock<std::shared_mutex> l(_children_mutex);
     _children.push_back(std::move(child_manager));
     auto* p = _children.back().get();
     DCHECK(p != nullptr);
@@ -57,12 +59,14 @@ bool SinkMemoryManager::can_accept_more_input(SinkOperatorMemoryManager* child_m
 }
 
 int64_t SinkMemoryManager::_total_releasable_memory() {
+    std::shared_lock<std::shared_mutex> l(_children_mutex);
     int64_t total = 0;
     std::for_each(_children.begin(), _children.end(), [&](auto& child) { total += child->releasable_memory(); });
     return total;
 }
 
 int64_t SinkMemoryManager::_total_writer_occupied_memory() {
+    std::shared_lock<std::shared_mutex> l(_children_mutex);
     int64_t total = 0;
     std::for_each(_children.begin(), _children.end(), [&](auto& child) { total += child->writer_occupied_memory(); });
     return total;

@@ -15,7 +15,9 @@
 #include "connector/common/memtable_partition_chunk_writer.h"
 
 #include <algorithm>
+#include <exception>
 #include <limits>
+#include <new>
 #include <utility>
 
 #include "base/time/monotime.h"
@@ -35,6 +37,10 @@ constexpr size_t kMinSortedRowGroupRows = 4096;
 // uncompressed Chunk bytes), so scale the row-group slice budget for already-buffered sorted
 // batches to avoid splitting a single sorted file into undersized row groups.
 constexpr int64_t kSortedRowGroupUncompressedMultiplier = 3;
+// Auxiliary memory per row during sorted flush: PermutationItem (8B) + Tie (1B) + sort scratch (~15B).
+// Accounted once a sorted MemTable holds at least kMinSortedRowGroupRows so narrow-column tables
+// (e.g. a single INT column) stay within the configured MemTable memory budget.
+constexpr int64_t kSortedSortOverheadBytesPerRow = 24;
 
 } // namespace
 
@@ -160,6 +166,58 @@ Status sort_chunks_to_permutation(const std::vector<ChunkPtr>& chunks, const Sor
                                 false);
 }
 
+// Idempotent RAII guard owned by an async MemTableFlushTask (and briefly by _seal_and_submit
+// across submit()). Guarantees inflight counters and live memory-manager deltas are released
+// exactly once across normal completion, exceptions, ThreadPool/Token cancellation, submit()
+// failure/throw, or unexpected task destruction without run()/cancel().
+struct MemTablePartitionChunkWriter::InflightFlushState {
+    MemTablePartitionChunkWriter* writer = nullptr;
+    MemTableBatch batch;
+    int64_t batch_bytes = 0;
+    bool close_file = false;
+    std::atomic<bool> released{true};
+    std::atomic<bool> submitted{false};
+
+    InflightFlushState(MemTablePartitionChunkWriter* w, MemTableBatch b, int64_t bytes, bool close)
+            : writer(w), batch(std::move(b)), batch_bytes(bytes), close_file(close) {}
+
+    ~InflightFlushState() {
+        if (!released.load(std::memory_order_acquire)) {
+            on_cancel(submitted.load(std::memory_order_acquire));
+        }
+    }
+
+    void release_after_run() noexcept {
+        if (released.exchange(true, std::memory_order_acq_rel)) {
+            return;
+        }
+        batch.clear();
+        writer->_release_inflight_accounting(batch_bytes, close_file);
+    }
+
+    void release_before_submit() noexcept {
+        if (released.exchange(true, std::memory_order_acq_rel)) {
+            return;
+        }
+        batch.clear();
+        writer->_release_inflight_accounting(batch_bytes, close_file);
+    }
+
+    void on_cancel(bool record_abort_error) noexcept {
+        if (released.exchange(true, std::memory_order_acq_rel)) {
+            return;
+        }
+        batch.clear();
+        if (record_abort_error && !writer->_shutting_down.load(std::memory_order_acquire)) {
+            try {
+                writer->record_error(Status::Aborted("MemTable async flush task was cancelled before execution"));
+            } catch (...) {
+            }
+        }
+        writer->_release_inflight_accounting(batch_bytes, close_file);
+    }
+};
+
 MemTablePartitionChunkWriter::MemTablePartitionChunkWriter(
         std::string partition, std::vector<int8_t> partition_field_null_list,
         const std::shared_ptr<BufferPartitionChunkWriterContext>& ctx)
@@ -175,9 +233,15 @@ MemTablePartitionChunkWriter::MemTablePartitionChunkWriter(
         _rowgroup_target_bytes = std::max<int64_t>(preferred, cfg_max);
     }
     if (_is_sorted()) {
-        // Sorted output files must be globally sorted across the entire file, so buffer up to
-        // _max_file_size before sorting and committing a complete sorted file.
-        _memtable_max_bytes = _max_file_size > 0 ? _max_file_size : _rowgroup_target_bytes;
+        // Bound sorted MemTable accumulation strictly by the configured MemTable/rowgroup budget
+        // (never expanding to 1 GiB _max_file_size) so sort peak RAM stays bounded while each
+        // flushed batch commits an independent globally-sorted output file. Still honor a smaller
+        // _max_file_size when explicitly configured.
+        if (_rowgroup_target_bytes > 0 && _max_file_size > 0) {
+            _memtable_max_bytes = std::min(_rowgroup_target_bytes, _max_file_size);
+        } else {
+            _memtable_max_bytes = _rowgroup_target_bytes > 0 ? _rowgroup_target_bytes : _max_file_size;
+        }
     } else {
         _memtable_max_bytes = _rowgroup_target_bytes;
     }
@@ -192,9 +256,44 @@ MemTablePartitionChunkWriter::MemTablePartitionChunkWriter(
 }
 
 MemTablePartitionChunkWriter::~MemTablePartitionChunkWriter() {
+    // Suppress external _error_handler callbacks during destruction: the owning sink's mutex
+    // and status may already have been destroyed in reverse member order.
+    _shutting_down.store(true, std::memory_order_release);
     if (_flush_token != nullptr) {
         _flush_token->shutdown();
+        std::unique_lock<std::mutex> l(_flush_mutex);
+        _flush_cv.wait(l, [&] { return _inflight_flush_count.load(std::memory_order_acquire) == 0; });
     }
+    (void)attach_inflight_memory_tracker(nullptr);
+}
+
+int64_t MemTablePartitionChunkWriter::_active_memtable_budget_bytes() const {
+    int64_t bytes = _active_memtable.bytes_usage();
+    if (_is_sorted() && _active_memtable.num_rows() >= static_cast<int64_t>(kMinSortedRowGroupRows)) {
+        bytes += _active_memtable.num_rows() * kSortedSortOverheadBytesPerRow;
+    }
+    return bytes;
+}
+
+bool MemTablePartitionChunkWriter::attach_inflight_memory_tracker(
+        const std::shared_ptr<std::atomic<int64_t>>& tracker) {
+    if (_attached_tracker_raw.load(std::memory_order_acquire) == tracker.get()) {
+        return true;
+    }
+    std::lock_guard<std::mutex> l(_flush_mutex);
+    if (_inflight_memory_tracker == tracker) {
+        return true;
+    }
+    const int64_t current = _inflight_flush_bytes.load(std::memory_order_relaxed);
+    if (_inflight_memory_tracker != nullptr && current != 0) {
+        _inflight_memory_tracker->fetch_sub(current, std::memory_order_relaxed);
+    }
+    _inflight_memory_tracker = tracker;
+    _attached_tracker_raw.store(tracker.get(), std::memory_order_release);
+    if (_inflight_memory_tracker != nullptr && current != 0) {
+        _inflight_memory_tracker->fetch_add(current, std::memory_order_relaxed);
+    }
+    return true;
 }
 
 Status MemTablePartitionChunkWriter::init() {
@@ -209,7 +308,7 @@ Status MemTablePartitionChunkWriter::write(const ChunkPtr& chunk) {
         return Status::OK();
     }
     _active_memtable.append(chunk);
-    if (_memtable_max_bytes > 0 && _active_memtable.bytes_usage() >= _memtable_max_bytes) {
+    if (_memtable_max_bytes > 0 && _active_memtable_budget_bytes() >= _memtable_max_bytes) {
         return _seal_and_submit(_is_sorted() /* close_file */, true /* wait_for_slot */);
     }
     return Status::OK();
@@ -240,16 +339,11 @@ Status MemTablePartitionChunkWriter::abort(const Status& cause) {
     record_error(cause);
     _active_memtable.clear();
     if (_flush_token != nullptr) {
-        // Cancel queued flush tasks and wait for any currently running task to exit before
-        // touching _file_writer / _out_stream on the caller thread.
+        // Cancel queued flush tasks and wait for any running or concurrently-cancelling task
+        // to release its inflight accounting before touching _file_writer / _out_stream.
         _flush_token->shutdown();
-        _inflight_flush_bytes.store(0, std::memory_order_relaxed);
-        _pending_close_flushes.store(0, std::memory_order_release);
-        {
-            std::lock_guard<std::mutex> l(_flush_mutex);
-            _inflight_flush_count.store(0, std::memory_order_release);
-        }
-        _flush_cv.notify_all();
+        std::unique_lock<std::mutex> l(_flush_mutex);
+        _flush_cv.wait(l, [&] { return _inflight_flush_count.load(std::memory_order_acquire) == 0; });
     }
     _flushable_file_bytes.store(0, std::memory_order_relaxed);
     _written_bytes.store(0, std::memory_order_relaxed);
@@ -313,6 +407,75 @@ Status MemTablePartitionChunkWriter::_wait_for_inflight_slot() {
     return status();
 }
 
+void MemTablePartitionChunkWriter::_release_inflight_accounting(int64_t batch_bytes, bool close_file) noexcept {
+    // Update counters, notify live memory manager, and signal _flush_cv while holding _flush_mutex
+    // so ~MemTablePartitionChunkWriter() / abort() cannot finish waking and destroy _flush_cv
+    // before notify_all() returns.
+    std::lock_guard<std::mutex> l(_flush_mutex);
+    _inflight_flush_bytes.fetch_sub(batch_bytes, std::memory_order_relaxed);
+    if (_inflight_memory_tracker != nullptr && batch_bytes != 0) {
+        _inflight_memory_tracker->fetch_sub(batch_bytes, std::memory_order_relaxed);
+    }
+    if (close_file) {
+        _pending_close_flushes.fetch_sub(1, std::memory_order_release);
+    }
+    _inflight_flush_count.fetch_sub(1, std::memory_order_release);
+    _flush_cv.notify_all();
+}
+
+Status MemTablePartitionChunkWriter::_execute_flush_catching(MemTableBatch batch, bool close_file) noexcept {
+    try {
+        return _execute_flush(std::move(batch), close_file);
+    } catch (const std::bad_alloc&) {
+        batch.clear();
+        try {
+            return Status::InternalError("MemTable async flush threw std::bad_alloc");
+        } catch (...) {
+            return Status::InternalError("");
+        }
+    } catch (const std::exception& e) {
+        batch.clear();
+        try {
+            return Status::InternalError(fmt::format("MemTable async flush threw exception: {}", e.what()));
+        } catch (...) {
+            try {
+                return Status::InternalError("MemTable async flush threw std::exception");
+            } catch (...) {
+                return Status::InternalError("");
+            }
+        }
+    } catch (...) {
+        batch.clear();
+        try {
+            return Status::InternalError("MemTable async flush threw unknown exception");
+        } catch (...) {
+            return Status::InternalError("");
+        }
+    }
+}
+
+void MemTablePartitionChunkWriter::_abort_after_flush_failure(const Status& st) noexcept {
+    try {
+        record_error(st);
+        // Call base PartitionChunkWriter::abort directly (never virtual abort(), which calls
+        // _flush_token->shutdown() and would abort on check_not_pool_thread_unlocked()).
+        (void)PartitionChunkWriter::abort(st);
+    } catch (const std::exception& e) {
+        try {
+            record_error(
+                    Status::InternalError(fmt::format("MemTable async flush abort threw exception: {}", e.what())));
+        } catch (...) {
+        }
+    } catch (...) {
+        try {
+            record_error(Status::InternalError("MemTable async flush abort threw unknown exception"));
+        } catch (...) {
+        }
+    }
+    _flushable_file_bytes.store(0, std::memory_order_relaxed);
+    _written_bytes.store(0, std::memory_order_relaxed);
+}
+
 Status MemTablePartitionChunkWriter::_seal_and_submit(bool close_file, bool wait_for_slot) {
     RETURN_IF_ERROR(status());
     MemTableBatch batch = _active_memtable.seal();
@@ -329,7 +492,7 @@ Status MemTablePartitionChunkWriter::_seal_and_submit(bool close_file, bool wait
     }
     if (_flush_token == nullptr) {
         _has_submitted_flush = true;
-        Status st = _execute_flush(std::move(batch), close_file);
+        Status st = _execute_flush_catching(std::move(batch), close_file);
         if (!st.ok()) {
             return abort(st);
         }
@@ -341,49 +504,41 @@ Status MemTablePartitionChunkWriter::_seal_and_submit(bool close_file, bool wait
     }
 
     const int64_t batch_bytes = batch.bytes_usage;
-    _inflight_flush_bytes.fetch_add(batch_bytes, std::memory_order_relaxed);
-    _inflight_flush_count.fetch_add(1, std::memory_order_release);
-    if (close_file) {
-        _pending_close_flushes.fetch_add(1, std::memory_order_release);
-    }
-    _has_submitted_flush = true;
-
-    auto shared_batch = std::make_shared<MemTableBatch>(std::move(batch));
+    // Allocate state and task BEFORE incrementing inflight counters so an allocation failure
+    // leaves inflight accounting untouched.
+    auto state = std::make_shared<InflightFlushState>(this, std::move(batch), batch_bytes, close_file);
     auto task = std::make_shared<MemTableFlushTask>(
-            [this, shared_batch = std::move(shared_batch), batch_bytes, close_file]() mutable {
-                DeferOp release([&]() {
-                    shared_batch->clear();
-                    _inflight_flush_bytes.fetch_sub(batch_bytes, std::memory_order_relaxed);
-                    if (close_file) {
-                        _pending_close_flushes.fetch_sub(1, std::memory_order_release);
-                    }
-                    {
-                        std::lock_guard<std::mutex> l(_flush_mutex);
-                        _inflight_flush_count.fetch_sub(1, std::memory_order_release);
-                    }
-                    _flush_cv.notify_all();
-                });
-                Status st = _execute_flush(std::move(*shared_batch), close_file);
+            [this, state, close_file]() noexcept {
+                DeferOp release([&]() noexcept { state->release_after_run(); });
+                Status st = _execute_flush_catching(std::move(state->batch), close_file);
                 if (!st.ok()) {
-                    record_error(st);
-                    (void)PartitionChunkWriter::abort(st);
-                    _flushable_file_bytes.store(0, std::memory_order_relaxed);
-                    _written_bytes.store(0, std::memory_order_relaxed);
+                    _abort_after_flush_failure(st);
                 }
             },
-            _mem_tracker);
+            _mem_tracker, [state]() noexcept { state->on_cancel(/*record_abort_error=*/true); });
 
+    {
+        std::lock_guard<std::mutex> l(_flush_mutex);
+        _inflight_flush_bytes.fetch_add(batch_bytes, std::memory_order_relaxed);
+        if (_inflight_memory_tracker != nullptr && batch_bytes != 0) {
+            _inflight_memory_tracker->fetch_add(batch_bytes, std::memory_order_relaxed);
+        }
+        if (close_file) {
+            _pending_close_flushes.fetch_add(1, std::memory_order_release);
+        }
+        _inflight_flush_count.fetch_add(1, std::memory_order_release);
+    }
+    state->released.store(false, std::memory_order_release);
+    state->submitted.store(true, std::memory_order_release);
+    _has_submitted_flush = true;
+
+    // Keep local `state` alive across submit(): if submit() returns an error status, we release
+    // cleanly without recording a synthetic Aborted error and let abort(submit_st) record the
+    // exact submit status. If submit() throws, ~InflightFlushState() still records Aborted and
+    // releases all inflight accounting.
     Status submit_st = _flush_token->submit(std::move(task));
     if (!submit_st.ok()) {
-        _inflight_flush_bytes.fetch_sub(batch_bytes, std::memory_order_relaxed);
-        if (close_file) {
-            _pending_close_flushes.fetch_sub(1, std::memory_order_release);
-        }
-        {
-            std::lock_guard<std::mutex> l(_flush_mutex);
-            _inflight_flush_count.fetch_sub(1, std::memory_order_release);
-        }
-        _flush_cv.notify_all();
+        state->release_before_submit();
         return abort(submit_st);
     }
     return Status::OK();
@@ -466,6 +621,10 @@ Status MemTablePartitionChunkWriter::_execute_flush(MemTableBatch batch, bool cl
         _flushable_file_bytes.store(0, std::memory_order_relaxed);
     }
     return Status::OK();
+}
+
+bool SpillPartitionChunkWriter::attach_inflight_memory_tracker(const std::shared_ptr<std::atomic<int64_t>>& tracker) {
+    return _memtable_writer != nullptr && _memtable_writer->attach_inflight_memory_tracker(tracker);
 }
 
 PartitionChunkWriterPtr BufferPartitionChunkWriterFactory::create(std::string partition,

@@ -121,6 +121,10 @@ public:
 
     virtual bool has_inflight_backpressure() const { return false; }
 
+    // Attach a shared atomic counter to receive live delta updates of inflight async flush bytes.
+    // Returns true if this writer actively maintains `tracker` on inflight byte transitions.
+    virtual bool attach_inflight_memory_tracker(const std::shared_ptr<std::atomic<int64_t>>& tracker) { return false; }
+
     virtual std::string current_filename() const;
 
     const std::string& partition() const { return _partition; }
@@ -220,6 +224,8 @@ public:
     int64_t get_inflight_flush_bytes() const override;
 
     bool has_inflight_backpressure() const override;
+
+    bool attach_inflight_memory_tracker(const std::shared_ptr<std::atomic<int64_t>>& tracker) override;
 
     std::string current_filename() const override;
 

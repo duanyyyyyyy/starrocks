@@ -42,6 +42,14 @@ ConnectorSinkOperator::ConnectorSinkOperator(OperatorFactory* factory, int32_t i
           _fragment_context(fragment_context),
           _num_sinkers(num_sinkers) {}
 
+ConnectorSinkOperator::~ConnectorSinkOperator() {
+    if (_connector_sink != nullptr) {
+        if (auto* op_mem_mgr = _connector_sink->op_mem_mgr(); op_mem_mgr != nullptr) {
+            op_mem_mgr->close();
+        }
+    }
+}
+
 Status ConnectorSinkOperator::prepare(RuntimeState* state) {
 #ifndef BE_TEST
     RETURN_IF_ERROR(Operator::prepare(state));
@@ -53,6 +61,9 @@ Status ConnectorSinkOperator::prepare(RuntimeState* state) {
 void ConnectorSinkOperator::close(RuntimeState* state) {
     if (_is_cancelled) {
         _connector_sink->rollback();
+    }
+    if (auto* op_mem_mgr = _connector_sink->op_mem_mgr(); op_mem_mgr != nullptr) {
+        op_mem_mgr->close();
     }
 #ifndef BE_TEST
     Operator::close(state);
@@ -100,6 +111,14 @@ bool ConnectorSinkOperator::is_finished() const {
         // stream and completes, tearing down the operator while async I/O is still in flight.
         const bool sink_finished = _connector_sink->is_finished();
         std::tie(status, finished) = _io_poller->poll();
+        if (auto* op_mem_mgr = _connector_sink->op_mem_mgr(); op_mem_mgr != nullptr) {
+            // Refresh cached _io_poller releasable memory (and reconcile writer occupied memory
+            // once finished) so peer drivers are never stalled by stale stats from this driver.
+            op_mem_mgr->update_releasable_memory();
+            if (sink_finished && finished) {
+                op_mem_mgr->update_writer_occupied_memory();
+            }
+        }
         if (status.ok()) {
             status = _connector_sink->status();
         }
@@ -116,6 +135,12 @@ Status ConnectorSinkOperator::set_finishing(RuntimeState* state) {
     _no_more_input = true;
 
     Status st = _connector_sink->finish();
+    if (auto* op_mem_mgr = _connector_sink->op_mem_mgr(); op_mem_mgr != nullptr) {
+        // Reconcile occupied/releasable stats and attach any writers created before EOF before
+        // this driver stops calling need_input().
+        op_mem_mgr->update_writer_occupied_memory();
+        op_mem_mgr->update_releasable_memory();
+    }
 
     // Decrement the counter unconditionally so the parallelism bookkeeping stays correct even when finish() fails.
     const bool is_last_sinker = _num_sinkers.fetch_sub(1, std::memory_order_acq_rel) == 1;

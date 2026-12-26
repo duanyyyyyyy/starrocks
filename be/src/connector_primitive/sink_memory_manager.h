@@ -16,6 +16,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <shared_mutex>
 #include <vector>
 
 namespace starrocks {
@@ -44,6 +45,9 @@ public:
 
     // Non-blocking backpressure hint (e.g., when a writer's async MemTable flush queue is full).
     virtual bool has_inflight_backpressure() const { return false; }
+
+    // Detach operator-owned resources and zero cached memory counters when the sink operator closes.
+    virtual void close() {}
 };
 
 /// 1. manage all sink operators in a query
@@ -72,6 +76,7 @@ private:
     MemTracker* _process_tracker = nullptr;
     MemTracker* _query_pool_tracker = nullptr;
     MemTracker* _query_tracker = nullptr;
+    mutable std::shared_mutex _children_mutex;
     std::vector<std::unique_ptr<SinkOperatorMemoryManager>> _children;
 };
 

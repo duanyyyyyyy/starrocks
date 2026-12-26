@@ -33,7 +33,7 @@ public:
                           std::shared_ptr<connector::SinkMemoryManager> sink_mem_mgr, FragmentContext* fragment_context,
                           std::atomic<int32_t>& num_sinkers);
 
-    ~ConnectorSinkOperator() override = default;
+    ~ConnectorSinkOperator() override;
 
     Status prepare(RuntimeState* state) override;
 
