@@ -158,6 +158,7 @@ public:
     FileCommitResult close() override;
 
 private:
+    Status _init_internal();
     void _ensure_chunk_writer();
     bool _can_parallel_encode_columns(const std::vector<ChunkPtr>& chunks, size_t total_rows) const;
     arrow::Result<std::shared_ptr<::parquet::schema::GroupNode>> _make_schema(
@@ -186,6 +187,9 @@ private:
 
     std::shared_ptr<::parquet::ParquetFileWriter> _writer;
     std::shared_ptr<parquet::ChunkWriter> _rowgroup_writer;
+    bool _initialized = false;
+    bool _closed = false;
+    Status _init_status;
     bool _all_single_leaf_columns = false;
     bool _all_slot_ref_evaluators = false;
     ThreadPool* _encode_thread_pool = nullptr;

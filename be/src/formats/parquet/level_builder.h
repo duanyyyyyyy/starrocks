@@ -137,6 +137,11 @@ public:
                                         std::span<const PermutationItem> permutation,
                                         const CallbackFunction& write_leaf_callback);
 
+    // Materializes a ConstColumn (including Const(Null) / only_null()) into a regular
+    // non-constant column matching `type_desc` using CoW-safe mutation (never mutating
+    // shared input columns in place). Returns non-const columns unchanged with zero copy.
+    static ColumnPtr materialize_if_const(const TypeDescriptor& type_desc, ColumnPtr col);
+
     static constexpr size_t kMaxRetainedScratchBytesPerBuffer = 256 * 1024;
 
     size_t retained_scratch_bytes() const;

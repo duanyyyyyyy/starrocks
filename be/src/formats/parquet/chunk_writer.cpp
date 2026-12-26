@@ -83,8 +83,11 @@ struct ParallelColumnEncodeState {
     int active_helpers{0};
     bool cancelled{false};
     Status first_error;
+    // Pre-allocated fallbacks so recording an error under OOM or unknown exceptions cannot throw.
+    Status fallback_oom_error{Status::MemoryAllocFailed("write rowgroup error: out of memory")};
+    Status fallback_unknown_error{Status::InternalError("write rowgroup error: unknown exception")};
 
-    void run_work_loop() {
+    void run_work_loop() noexcept {
         const size_t num_cols = col_order.size();
         while (!has_error.load(std::memory_order_acquire)) {
             const size_t order_idx = next_idx.fetch_add(1, std::memory_order_relaxed);
@@ -93,16 +96,30 @@ struct ParallelColumnEncodeState {
             }
             const size_t col_idx = col_order[order_idx];
             Status st;
+            bool use_oom_fallback = false;
+            bool use_unknown_fallback = false;
             try {
                 st = encode_col(col_idx);
             } catch (const std::exception& e) {
-                st = Status::IOError(fmt::format("write rowgroup error: {}", e.what()));
+                try {
+                    st = Status::IOError(fmt::format("write rowgroup error: {}", e.what()));
+                } catch (...) {
+                    use_oom_fallback = true;
+                }
+            } catch (...) {
+                use_unknown_fallback = true;
             }
-            if (!st.ok()) {
+            if (!st.ok() || use_oom_fallback || use_unknown_fallback) {
                 has_error.store(true, std::memory_order_release);
                 std::lock_guard<std::mutex> lg(mu);
                 if (first_error.ok()) {
-                    first_error = std::move(st);
+                    if (!st.ok()) {
+                        first_error = std::move(st);
+                    } else if (use_oom_fallback) {
+                        first_error = std::move(fallback_oom_error);
+                    } else {
+                        first_error = std::move(fallback_unknown_error);
+                    }
                 }
                 break;
             }
@@ -112,62 +129,9 @@ struct ParallelColumnEncodeState {
 
 Status run_parallel_columns(const std::vector<TypeDescriptor>& type_descs, ThreadPool* pool, int32_t max_threads,
                             std::function<Status(size_t)> encode_col) {
-    const size_t num_cols = type_descs.size();
-    if (num_cols == 0) {
-        return Status::OK();
-    }
-
-    auto state = std::make_shared<ParallelColumnEncodeState>();
-    state->col_order.resize(num_cols);
-    std::iota(state->col_order.begin(), state->col_order.end(), size_t{0});
-    // Longest-Processing-Time-first ordering starts variable-length string/binary columns first
-    // so they do not become stragglers at the end of a row group.
-    std::stable_sort(state->col_order.begin(), state->col_order.end(), [&](size_t lhs, size_t rhs) {
-        return column_encode_weight(type_descs[lhs]) > column_encode_weight(type_descs[rhs]);
-    });
-    state->encode_col = std::move(encode_col);
-
-    const int32_t pool_max = std::max(1, pool->max_threads());
-    const int32_t requested = max_threads > 0 ? max_threads : std::min(kDefaultMaxParallelEncodeThreads, pool_max);
-    const size_t effective_threads =
-            std::min<size_t>(num_cols, static_cast<size_t>(std::max(1, std::min(requested, pool_max))));
-    const size_t num_helpers = effective_threads > 1 ? effective_threads - 1 : 0;
-
-    MemTracker* mem_tracker = CurrentThread::mem_tracker();
-    for (size_t h = 0; h < num_helpers; ++h) {
-        Status submit_st = pool->submit_func([state, mem_tracker]() {
-            {
-                std::lock_guard<std::mutex> lg(state->mu);
-                if (state->cancelled) {
-                    return;
-                }
-                ++state->active_helpers;
-            }
-            DeferOp done_guard([&]() {
-                std::lock_guard<std::mutex> lg(state->mu);
-                if (--state->active_helpers == 0 && state->cancelled) {
-                    state->cv.notify_one();
-                }
-            });
-            if (mem_tracker != nullptr) {
-                SCOPED_THREAD_LOCAL_MEM_TRACKER_SETTER(mem_tracker);
-                state->run_work_loop();
-            } else {
-                state->run_work_loop();
-            }
-        });
-        if (!submit_st.ok()) {
-            break;
-        }
-    }
-
-    state->run_work_loop();
-
-    std::unique_lock<std::mutex> ul(state->mu);
-    state->cancelled = true;
-    state->cv.wait(ul, [&]() { return state->active_helpers == 0; });
-    state->encode_col = nullptr;
-    return state->first_error;
+    return run_parallel_columns_with_submitter(
+            type_descs, pool->max_threads(), max_threads,
+            [pool](std::function<void()> task) { return pool->submit_func(std::move(task)); }, std::move(encode_col));
 }
 
 // Normalize evaluated columns for a single schema field across chunks so every entry in
@@ -181,8 +145,8 @@ void normalize_columns_for_permutation(const TypeDescriptor& type_desc, std::vec
         if (col == nullptr) {
             continue;
         }
-        if (col->is_constant()) {
-            col = ColumnHelper::materialize_const_column(type_desc, col->size(), std::move(col));
+        if (UNLIKELY(col->is_constant())) {
+            col = LevelBuilder::materialize_if_const(type_desc, std::move(col));
         }
         if (col->is_nullable()) {
             any_nullable = true;
@@ -206,6 +170,79 @@ void normalize_columns_for_permutation(const TypeDescriptor& type_desc, std::vec
 }
 
 } // namespace
+
+Status run_parallel_columns_with_submitter(const std::vector<TypeDescriptor>& type_descs, int32_t pool_max_threads,
+                                           int32_t max_threads,
+                                           const std::function<Status(std::function<void()>)>& submit_func,
+                                           std::function<Status(size_t)> encode_col) {
+    const size_t num_cols = type_descs.size();
+    if (num_cols == 0) {
+        return Status::OK();
+    }
+
+    auto state = std::make_shared<ParallelColumnEncodeState>();
+    state->col_order.resize(num_cols);
+    std::iota(state->col_order.begin(), state->col_order.end(), size_t{0});
+    // Longest-Processing-Time-first ordering starts variable-length string/binary columns first
+    // so they do not become stragglers at the end of a row group.
+    std::stable_sort(state->col_order.begin(), state->col_order.end(), [&](size_t lhs, size_t rhs) {
+        return column_encode_weight(type_descs[lhs]) > column_encode_weight(type_descs[rhs]);
+    });
+    state->encode_col = std::move(encode_col);
+
+    const int32_t pool_max = std::max(1, pool_max_threads);
+    const int32_t requested = max_threads > 0 ? max_threads : std::min(kDefaultMaxParallelEncodeThreads, pool_max);
+    const size_t effective_threads =
+            std::min<size_t>(num_cols, static_cast<size_t>(std::max(1, std::min(requested, pool_max))));
+    const size_t num_helpers = effective_threads > 1 ? effective_threads - 1 : 0;
+
+    {
+        // Install the RAII guard *before* submitting the first helper so every exit path
+        // (normal completion, submit failure, or exception thrown mid-submission) stops
+        // running helpers from claiming more columns, cancels queued helpers, and waits for
+        // all active helpers to finish before returning/unwinding into caller stack frames.
+        // Kept in an inner scope so it executes strictly *before* reading `state->first_error`.
+        DeferOp cancel_and_wait([&]() {
+            state->has_error.store(true, std::memory_order_release);
+            std::unique_lock<std::mutex> ul(state->mu);
+            state->cancelled = true;
+            state->cv.wait(ul, [&]() { return state->active_helpers == 0; });
+            state->encode_col = nullptr;
+        });
+
+        MemTracker* mem_tracker = CurrentThread::mem_tracker();
+        for (size_t h = 0; h < num_helpers; ++h) {
+            Status submit_st = submit_func([state, mem_tracker]() {
+                {
+                    std::lock_guard<std::mutex> lg(state->mu);
+                    if (state->cancelled) {
+                        return;
+                    }
+                    ++state->active_helpers;
+                }
+                DeferOp done_guard([&]() {
+                    std::lock_guard<std::mutex> lg(state->mu);
+                    if (--state->active_helpers == 0 && state->cancelled) {
+                        state->cv.notify_one();
+                    }
+                });
+                if (mem_tracker != nullptr) {
+                    SCOPED_THREAD_LOCAL_MEM_TRACKER_SETTER(mem_tracker);
+                    state->run_work_loop();
+                } else {
+                    state->run_work_loop();
+                }
+            });
+            if (!submit_st.ok()) {
+                break;
+            }
+        }
+
+        state->run_work_loop();
+    }
+
+    return std::move(state->first_error);
+}
 
 ChunkWriter::ChunkWriter(::parquet::RowGroupWriter* rg_writer, std::vector<TypeDescriptor> type_descs,
                          std::shared_ptr<::parquet::schema::GroupNode> schema,

@@ -60,6 +60,12 @@ namespace starrocks::parquet {
 
 class LevelBuilder;
 
+// Cooperative, deadlock-free parallel column encoder helper (exposed for exception-safety testing).
+Status run_parallel_columns_with_submitter(const std::vector<TypeDescriptor>& type_descs, int32_t pool_max_threads,
+                                           int32_t max_threads,
+                                           const std::function<Status(std::function<void()>)>& submit_func,
+                                           std::function<Status(size_t)> encode_col);
+
 // Wraps parquet::RowGroupWriter.
 // Write chunks into buffer. Flush on closing.
 class ChunkWriter {

@@ -34,6 +34,7 @@
 #include "column/array_column.h"
 #include "column/column.h"
 #include "column/column_helper.h"
+#include "column/const_column.h"
 #include "column/fixed_length_column.h"
 #include "column/map_column.h"
 #include "column/nullable_column.h"
@@ -185,6 +186,18 @@ void LevelBuilder::_trim_oversized_scratch_buffers() {
     trim_if_oversized(_scratch_tz_offsets, kMaxRetainedScratchBytesPerBuffer);
 }
 
+ColumnPtr LevelBuilder::materialize_if_const(const TypeDescriptor& type_desc, ColumnPtr col) {
+    if (UNLIKELY(col->is_constant())) {
+        const size_t nrows = col->size();
+        if (nrows == 0) {
+            return col->only_null() ? ColumnHelper::create_column(type_desc, true)
+                                    : down_cast<const ConstColumn*>(col.get())->data_column()->clone_empty();
+        }
+        return ColumnHelper::materialize_const_column(type_desc, nrows, std::move(col));
+    }
+    return col;
+}
+
 Status LevelBuilder::write(const LevelBuilderContext& ctx, const ColumnPtr& col,
                            const CallbackFunction& write_leaf_callback) {
     DeferOp trim_guard([this] { _trim_oversized_scratch_buffers(); });
@@ -236,6 +249,7 @@ StatusOr<bool> LevelBuilder::write_by_permutation(std::span<const Column* const>
     bool any_has_null = false;
     std::vector<const uint8_t*> null_ptrs;
     for (const Column* col : raw_cols) {
+        DCHECK(col != nullptr && !col->is_constant());
         if (col->has_null()) {
             any_has_null = true;
             break;
@@ -521,6 +535,10 @@ StatusOr<bool> LevelBuilder::write_by_permutation(std::span<const Column* const>
 Status LevelBuilder::_write_column_chunk(const LevelBuilderContext& ctx, const TypeDescriptor& type_desc,
                                          const ::parquet::schema::NodePtr& node, const ColumnPtr& col,
                                          const CallbackFunction& write_leaf_callback) {
+    if (UNLIKELY(col->is_constant())) {
+        ColumnPtr materialized = materialize_if_const(type_desc, col);
+        return _write_column_chunk(ctx, type_desc, node, materialized, write_leaf_callback);
+    }
     switch (type_desc.type) {
     case TYPE_BOOLEAN: {
         return _write_boolean_column_chunk(ctx, type_desc, node, col, write_leaf_callback);

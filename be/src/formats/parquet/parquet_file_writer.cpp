@@ -154,6 +154,9 @@ bool ParquetFileWriter::_can_parallel_encode_columns(const std::vector<ChunkPtr>
 }
 
 Status ParquetFileWriter::write(Chunk* chunk) {
+    if (!_initialized || _writer == nullptr) {
+        return !_init_status.ok() ? _init_status : Status::InternalError("parquet file writer is not initialized");
+    }
     _ensure_chunk_writer();
     if (!_rowgroup_writer->has_active_row_group()) {
         _rowgroup_writer->reset(_writer->AppendBufferedRowGroup());
@@ -170,6 +173,9 @@ Status ParquetFileWriter::write(Chunk* chunk) {
 }
 
 Status ParquetFileWriter::write_batch(const std::vector<ChunkPtr>& chunks) {
+    if (!_initialized || _writer == nullptr) {
+        return !_init_status.ok() ? _init_status : Status::InternalError("parquet file writer is not initialized");
+    }
     if (_rowgroup_writer != nullptr && _rowgroup_writer->has_active_row_group()) {
         RETURN_IF_ERROR(_flush_row_group());
     }
@@ -257,6 +263,9 @@ Status ParquetFileWriter::write_batch(const std::vector<ChunkPtr>& chunks) {
 
 Status ParquetFileWriter::write_batch(const std::vector<ChunkPtr>& chunks,
                                       std::span<const PermutationItem> permutation) {
+    if (!_initialized || _writer == nullptr) {
+        return !_init_status.ok() ? _init_status : Status::InternalError("parquet file writer is not initialized");
+    }
     if (_rowgroup_writer != nullptr && _rowgroup_writer->has_active_row_group()) {
         RETURN_IF_ERROR(_flush_row_group());
     }
@@ -331,10 +340,36 @@ Status ParquetFileWriter::write_batch(const std::vector<ChunkPtr>& chunks,
 FileCommitResult ParquetFileWriter::close() {
     FileCommitResult result{
             .io_status = Status::OK(), .format = PARQUET, .location = _location, .rollback_action = _rollback_action};
-    try {
-        if (_writer != nullptr) {
-            _writer->Close();
+    if (_closed) {
+        result.io_status.update(!_init_status.ok() ? _init_status
+                                                   : Status::InternalError("parquet file writer is already closed"));
+        return result;
+    }
+    _closed = true;
+
+    if (!_initialized || _writer == nullptr) {
+        result.io_status.update(!_init_status.ok() ? _init_status
+                                                   : Status::InternalError("parquet file writer is not initialized"));
+        // Only close synchronous output streams when init() never succeeded.
+        // AsyncParquetOutputStream wraps an AsyncFlushOutputStream whose async close task captures
+        // raw `this`; before init() succeeds the stream has not been handed off to
+        // AsyncFlushStreamPoller, so scheduling an async close task here would risk heap-UAF once
+        // the caller drops the stream.
+        if (_output_stream != nullptr && !_output_stream->closed() &&
+            dynamic_cast<parquet::AsyncParquetOutputStream*>(_output_stream.get()) == nullptr) {
+            if (auto status = _output_stream->Close(); !status.ok()) {
+                result.io_status.update(
+                        Status::IOError(fmt::format("{}: {}", "close output stream error", status.message())));
+            }
         }
+        _rowgroup_writer = nullptr;
+        _writer = nullptr;
+        wipe_key_material();
+        return result;
+    }
+
+    try {
+        _writer->Close();
         FAIL_POINT_TRIGGER_EXECUTE(parquet_writer_throw_exception, {
             throw ::parquet::ParquetException("Parquet writer throws exception by fail point");
         });
@@ -345,29 +380,52 @@ FileCommitResult ParquetFileWriter::close() {
     FAIL_POINT_TRIGGER_EXECUTE(parquet_writer_close_failed,
                                { result.io_status.update(Status::IOError("writer close failed by fail point")); });
 
-    if (auto status = _output_stream->Close(); !status.ok()) {
-        result.io_status.update(Status::IOError(fmt::format("{}: {}", "close output stream error", status.message())));
+    if (_output_stream != nullptr) {
+        if (auto status = _output_stream->Close(); !status.ok()) {
+            result.io_status.update(
+                    Status::IOError(fmt::format("{}: {}", "close output stream error", status.message())));
+        }
     }
 
     if (result.io_status.ok()) {
-        result.file_statistics = _statistics(_writer->metadata().get(), _writer_options->column_ids.has_value(),
-                                             _writer_options->collect_column_statistics_by_name);
-        result.file_statistics.file_size = _output_stream->Tell().MoveValueUnsafe();
-        // Hand the per-file encryption material to the sink so FE can build the
-        // Iceberg key_metadata. Only set when the file was written encrypted.
-        if (!_file_dek.empty()) {
-            result.encryption_dek = _file_dek;
-            result.encryption_aad_prefix = _aad_prefix;
+        auto meta_data = _writer->metadata();
+        if (meta_data == nullptr) {
+            result.io_status.update(Status::InternalError("parquet file metadata is null after close"));
+        } else {
+            result.file_statistics = _statistics(meta_data.get(), _writer_options->column_ids.has_value(),
+                                                 _writer_options->collect_column_statistics_by_name);
+            if (_output_stream != nullptr) {
+                auto tell_res = _output_stream->Tell();
+                if (tell_res.ok()) {
+                    result.file_statistics.file_size = tell_res.ValueUnsafe();
+                } else {
+                    result.io_status.update(
+                            Status::IOError(fmt::format("tell output stream error: {}", tell_res.status().message())));
+                }
+            }
+            // Hand the per-file encryption material to the sink so FE can build the
+            // Iceberg key_metadata. Only set when the file was written encrypted.
+            if (result.io_status.ok() && !_file_dek.empty()) {
+                result.encryption_dek = _file_dek;
+                result.encryption_aad_prefix = _aad_prefix;
+            }
         }
     }
 
     _rowgroup_writer = nullptr;
     _writer = nullptr;
+    wipe_key_material();
     return result;
 }
 
 int64_t ParquetFileWriter::get_written_bytes() {
-    int64_t n = _output_stream->Tell().MoveValueUnsafe();
+    int64_t n = 0;
+    if (_output_stream != nullptr) {
+        auto tell_res = _output_stream->Tell();
+        if (tell_res.ok()) {
+            n = tell_res.ValueUnsafe();
+        }
+    }
     if (_rowgroup_writer != nullptr) {
         n += _rowgroup_writer->estimated_buffered_bytes();
     }
@@ -555,6 +613,20 @@ arrow::Result<std::shared_ptr<::parquet::schema::GroupNode>> ParquetFileWriter::
 }
 
 Status ParquetFileWriter::init() {
+    _init_status = _init_internal();
+    _initialized = _init_status.ok();
+    if (!_initialized) {
+        _rowgroup_writer = nullptr;
+        _writer = nullptr;
+        wipe_key_material();
+    }
+    return _init_status;
+}
+
+Status ParquetFileWriter::_init_internal() {
+    if (_output_stream == nullptr) {
+        return Status::InvalidArgument("parquet output stream is null");
+    }
     _all_slot_ref_evaluators = true;
     for (auto& e : _column_evaluators) {
         RETURN_IF_ERROR(e->init());
@@ -672,7 +744,14 @@ Status ParquetFileWriter::init() {
         }
     }
 
-    _writer = ::parquet::ParquetFileWriter::Open(_output_stream, _schema, _properties);
+    try {
+        _writer = ::parquet::ParquetFileWriter::Open(_output_stream, _schema, _properties);
+    } catch (const std::exception& e) {
+        return Status::IOError(fmt::format("open parquet file writer error: {}", e.what()));
+    }
+    if (_writer == nullptr) {
+        return Status::InternalError("failed to open parquet file writer");
+    }
     return Status::OK();
 }
 
